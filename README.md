@@ -46,28 +46,19 @@ A 0 lux reading is treated as a valid dark reading, not a sensor error. The `LUX
 
 ## Prerequisites
 
-- **Kernel**: Asahi fairydust branch with `CONFIG_IIO_AOP_SENSOR_ALS=m`
-- **Firmware**: `apple/aop-als-cal.bin` in `/lib/firmware/` (see [Extracting Calibration](#extracting-calibration-data))
-- **Packages**: none beyond Python 3 (`brightnessctl` recommended)
+- **Kernel**: Asahi kernel **6.19 or newer** with `CONFIG_IIO_AOP_SENSOR_ALS=m` (the `aop_als` driver first landed in the Asahi 6.19 kernel series). Earlier kernels lack the driver entirely. Built as a module, it exposes the sensor as a standard IIO device.
+- **Firmware**: the `aop-als-cal.bin` ALS calibration blob, served to the kernel under `/lib/firmware/`. There are two valid locations depending on how you obtained it (see [Extracting Calibration Data](#extracting-calibration-data)):
+  - `/lib/firmware/vendor/apple/aop-als-cal.bin` — written by the official Asahi installer's vendor firmware package (loaded from the ESP at boot via dracut; `/lib/firmware/vendor` symlinks to `/vendorfw`).
+  - `/lib/firmware/apple/aop-als-cal.bin` — written manually from an `ioreg` dump via `extract-als-cal.py`.
+  The driver requests firmware by the name `apple/aop-als-cal.bin`; the kernel firmware loader searches `/lib/firmware/` (including the `vendor` symlink), so either location satisfies the request.
+- **Packages**: Python 3 and `brightnessctl` (fedora's `iio-sensor-proxy` is useful for desktop integration and DE auto-brightness, but this daemon reads lux straight from the IIO sysfs node `/sys/bus/iio/devices/iio:device*/in_illuminance_input` and does not depend on the D-Bus service).
 - **Desktop**: any DE/WM with a backlight device (tested on Hyprland); `brightnessctl` installed
 
 ## Installation
 
-### 1. Extract ALS calibration from macOS
+### 1. Extract ALS calibration
 
-Boot into macOS and capture the ioreg dump:
-
-```bash
-ioreg -l -a > ioreg-full.xml
-```
-
-Copy `ioreg-full.xml` to your Linux system, then extract the calibration:
-
-```bash
-python3 extract-als-cal.py ioreg-full.xml
-sudo cp aop-als-cal.bin /lib/firmware/apple/aop-als-cal.bin
-sudo dracut --force --kver $(uname -r)
-```
+The ALS sensor needs its per-unit factory calibration blob from macOS. See [Extracting Calibration Data](#extracting-calibration-data) for the two supported paths — the **official Asahi installer** (recommended) or the **manual `ioreg` + `extract-als-cal.py`** method. The file must end up at `/lib/firmware/vendor/apple/aop-als-cal.bin` (installer) or `/lib/firmware/apple/aop-als-cal.bin` (manual).
 
 ### 2. Install the auto-brightness daemon
 
@@ -98,11 +89,44 @@ systemctl --user status auto-brightness
 
 ## Extracting Calibration Data
 
-The ALS sensor requires factory calibration data from macOS. The `extract-als-cal.py` script parses a macOS `ioreg -l -a` XML dump and extracts the `CalibrationData` blob from the `AppleSPUVD6286` node.
+The ALS sensor requires factory calibration data from macOS. Without this calibration file, the ALS sensor will report **0 lux**. The calibration data is device-specific (per-unit factory calibration), so it must come from your own machine — there is no shared blob to download.
 
-**Without this calibration file, the ALS sensor will report 0 lux.**
+The kernel driver (`aop_als`, Asahi `fairydust` branch) requests the firmware by name `apple/aop-als-cal.bin`, and the Linux firmware loader resolves that under `/lib/firmware/`. Two supported paths produce that file.
 
-The calibration data is device-specific (per-unit factory calibration), so you must extract it from your own machine's macOS installation.
+### Path A — Official Asahi installer (recommended)
+
+This is the path used when you install or re-run the [Asahi installer](https://alx.sh). You do **not** need to boot macOS manually, capture an `ioreg` dump, or copy files by hand — the installer collects the calibration from your machine and packages it for you.
+
+1. From a running Asahi system, shut down normally.
+2. Press and hold the **power button** until "Loading startup options…" appears, then release it.
+3. Click **Options** (Recovery). Authenticate with your macOS user credentials when prompted.
+4. In Recovery, open Terminal (**⌘⇧T**, or *Utilities → Terminal*).
+5. Run the installer:
+   ```bash
+   curl https://alx.sh | sh
+   ```
+6. Choose **Rebuild vendor firmware package** (this is the option that re-extracts vendor firmware — including the ALS calibration — from macOS).
+7. Quit the installer and **reboot**.
+
+What this writes: the installer gathers `apple/aop-als-cal.bin` (from the macOS `ioreg` `als` node / FactoryData) and packs it into the **vendor firmware package** on the ESP. At boot, the Asahi dracut module (`99asahi-firmware`) unpacks that package into the initramfs at `/vendorfw/` and the `linux-firmware` loader also sees it as `/lib/firmware/vendor/apple/aop-als-cal.bin`. The vendor package is refreshed from the ESP on each boot. Booting the full macOS desktop is not required; Recovery's terminal is sufficient.
+
+### Path B — Manual `ioreg` + `extract-als-cal.py` (alternative)
+
+Use this if you prefer to extract the calibration yourself, or if the official installer is unavailable. It writes the file to a **different** persistent location: `/lib/firmware/apple/aop-als-cal.bin`. `extract-als-cal.py` is **part of this repository** (it ships in the upstream `juicecultus/asahi-auto-brightness` distribution, not a third-party tool); it parses a macOS `ioreg -l -a` XML plist dump and pulls the `CalibrationData` blob from the `AppleSPUVD6286` (or similar ALS) node.
+
+1. Boot into macOS and capture the ioreg dump:
+   ```bash
+   ioreg -l -a > ioreg-full.xml
+   ```
+2. Copy `ioreg-full.xml` to your Linux system, then extract and install the calibration:
+   ```bash
+   python3 extract-als-cal.py ioreg-full.xml
+   sudo cp aop-als-cal.bin /lib/firmware/apple/aop-als-cal.bin
+   sudo dracut --force --kver $(uname -r)
+   ```
+3. Reboot.
+
+The manual copy to `/lib/firmware/apple/` is a plain on-disk file, independent of the ESP-backed vendor package, and survives reboots on its own. If both copies exist they are equivalent data; keep whichever you prefer, but do not assume one silently replaces the other — the kernel loads whichever file the firmware loader finds first, so remove the copy you do not intend to use if you want deterministic provenance.
 
 ## Desktop Integration
 
@@ -174,7 +198,7 @@ The preference offset is clamped to ±`NORM_MAX` (the full normalized range) and
 
 ## Troubleshooting
 
-**Brightness stays at the floor and the room is dark**: the ALS is reading 0 lux. This is a valid dark reading — the curve maps 0 lux to the floor (2%). If the room is genuinely dark, this is correct. If the room is lit, the sensor is stuck at zero, usually a missing or wrong calibration file. Re-extract from macOS (see [Extracting Calibration Data](#extracting-calibration-data)).
+**Brightness stays at the floor and the room is dark**: the ALS is reading 0 lux. This is a valid dark reading — the curve maps 0 lux to the floor (2%). If the room is genuinely dark, this is correct. If the room is lit, the sensor is stuck at zero, usually a missing or wrong calibration file. Re-extract the calibration via the [official Asahi installer](#path-a-official-asahi-installer-recommended) (rebuild the vendor firmware package) or the [manual `ioreg` path](#path-b-manual-ioreg-extract-als-calpy-alternative), then reboot (see [Extracting Calibration Data](#extracting-calibration-data)). Verify the file is present at `/lib/firmware/vendor/apple/aop-als-cal.bin` (installer) or `/lib/firmware/apple/aop-als-cal.bin` (manual) and that you regenerated the initramfs with `sudo dracut --force --kver $(uname -r)` for the manual path.
 
 **Daemon crash-loops after reboot**: The IIO device number may change. The daemon auto-detects it, but if the `aop_als` module loads late, the daemon will retry every 5 seconds (`Restart=always`).
 
