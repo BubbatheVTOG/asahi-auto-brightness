@@ -2,9 +2,10 @@
 
 Automatic display brightness based on the ambient light sensor (ALS) for Apple Silicon laptops running [Asahi Linux](https://asahilinux.org/).
 
-> **Fork note:** this fork makes two changes against upstream:
+> **Fork note:** this fork makes three changes against upstream:
 > 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
 > 2. **Control loop:** fixed 50-units-per-250ms ramp → first-order proportional controller (EWMA-smoothed lux, proportional step, clamped, with deadband), so it tracks ambient changes in ~1–2 s with no overshoot. Exact-zero lux samples are treated as sensor errors and never drive the backlight down.
+> 3. **Refactor & tests:** tuning constants live in an immutable `Config` dataclass and all control math is pure, with deterministic tests in `tests/`.
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
 
@@ -15,7 +16,7 @@ Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and o
 ```
 VD6286 sensor → aop_als kernel module → IIO sysfs
     → auto-brightness daemon (reads lux from IIO sysfs)
-    → brightnessctl → /sys/class/backlight/<device>/brightness
+    → /sys/class/backlight/<device>/brightness (brightnessctl fallback)
 ```
 
 The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, maps it to a target brightness through a piecewise-linear curve, and drives the backlight with a proportional step each 100 ms tick. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl`.
@@ -99,7 +100,7 @@ No KDE components or D-Bus APIs are required.
 Edit the `LUX_CURVE` table in `auto-brightness`. Values are percentages of the normalized brightness range (0–10000):
 
 ```python
-LUX_CURVE = [
+LUX_CURVE = (
     (0,     2),    # 0 lux    →  2% brightness
     (1,     3),    # 1 lux    →  3% brightness
     (5,     6),    # 5 lux    →  6% brightness
@@ -110,25 +111,48 @@ LUX_CURVE = [
     (400,  80),    # 400 lux  → 80% brightness
     (700,  92),    # 700 lux  → 92% brightness
     (1000, 100),   # 1000+ lux → 100% brightness
-]
+)
 ```
 
 Values are linearly interpolated between points.
 
+## Development
+
+Deterministic tests for the pure control core (no framework, no hardware):
+
+```bash
+python3 tests/test_auto_brightness.py
+```
+
+(also pytest-compatible, if installed). End-to-end behavior can be exercised against a fake sensor and backlight without touching the real one:
+
+```bash
+mkdir -p /tmp/abtest/bl
+echo 460 > /tmp/abtest/als
+echo 300 > /tmp/abtest/bl/brightness
+echo 509 > /tmp/abtest/bl/max_brightness
+ALS_SENSOR=/tmp/abtest/als ALS_BACKLIGHT=/tmp/abtest/bl ./auto-brightness --debug
+```
+
+Then rewrite `/tmp/abtest/als` or `/tmp/abtest/bl/brightness` (simulating user input) and watch the daemon respond.
+
 ## Tuning Parameters
 
-| Parameter | Default | Description |
-|-----------|---------|-------------|
-| `POLL_INTERVAL` | 0.1s (`AB_POLL`) | How often to read the sensor |
-| `STEP_GAIN` | 0.35 (`AB_GAIN`) | Proportional gain per tick (fraction of error) |
-| `EMA_ALPHA` | 0.35 (`AB_EMA`) | EWMA weight for new lux samples |
-| `MAX_STEP` | 800 | Max change per tick (8% of range) |
-| `DEADBAND` | 10 | No write when within this of target |
+All tuning lives in the frozen `Config` dataclass. The first three are overridable via environment.
 
-Also configurable via environment: `AB_POLL`, `AB_GAIN`, `AB_EMA`. For development, sensors/backlights can be faked with `ALS_SENSOR=/path/to/file` and `ALS_BACKLIGHT=/path/to/dir`, and `--debug` prints per-tick state.
-| `LUX_CHANGE_PCT` | 75% | Lux change to resume after manual override |
-| `LUX_CHANGE_MIN` | 5 | Minimum absolute lux change (low-light) |
-| `MIN_BRIGHTNESS` | 200 | Floor brightness (units out of 10000) |
+| `Config` field | Default | Override | Description |
+|----------------|---------|----------|-------------|
+| `poll` | 0.1s | `AB_POLL` | How often to read the sensor |
+| `gain` | 0.35 | `AB_GAIN` | Proportional gain per tick (fraction of error) |
+| `ema` | 0.35 | `AB_EMA` | EWMA weight for new lux samples |
+| `max_step` | 800 | — | Max change per tick (8% of range) |
+| `deadband` | 10 | — | No write when within this of the target |
+| `floor` | 200 | — | Floor brightness (units out of 10000) |
+| `override_delta` | 150 | — | External change (units) counted as user input |
+| `resume_pct` | 75% | — | Lux change to resume after manual override |
+| `resume_min_lux` | 5 | — | Minimum absolute lux change (low-light) |
+| `zero_limit` | 20 | — | Consecutive zero samples (~2s) before holding |
+| `zero_log_every` | 100 | — | Log sustained-zero status every N ticks |
 
 ## Tested Hardware
 
@@ -137,7 +161,7 @@ Also configurable via environment: `AB_POLL`, `AB_GAIN`, `AB_EMA`. For developme
 
 ## Troubleshooting
 
-**ALS reads 0 lux**: Missing or wrong calibration file. Re-extract from macOS.
+**Brightness never changes and the log says "sustained zero-lux"**: the ALS reports 0 — usually a missing or wrong calibration file. Re-extract from macOS (see [Extracting Calibration Data](#extracting-calibration-data)). Note: this fork treats zero-lux readings as sensor errors and *holds* brightness rather than dimming, so a bad calibration file means "no auto-adjustment", not a dark screen.
 
 **Daemon crash-loops after reboot**: The IIO device number may change. The daemon auto-detects it, but if the `aop_als` module loads late, the daemon will retry every 5 seconds (`Restart=always`).
 
