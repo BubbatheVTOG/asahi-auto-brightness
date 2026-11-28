@@ -2,6 +2,8 @@
 
 Automatic display brightness based on the ambient light sensor (ALS) for Apple Silicon laptops running [Asahi Linux](https://asahilinux.org/).
 
+> **Fork note:** this fork ports the daemon away from KDE's ScreenBrightness D-Bus API to plain sysfs/`brightnessctl`, so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies. Upstream targets KDE Plasma 6+; this fork keeps the same behavior otherwise.
+
 Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and other Apple Silicon laptops, driven by the `aop_als` kernel module from the [Asahi fairydust](https://github.com/AsahiLinux/linux/tree/fairydust) kernel.
 
 ## How It Works
@@ -9,16 +11,15 @@ Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and o
 ```
 VD6286 sensor → aop_als kernel module → IIO sysfs
     → auto-brightness daemon (reads lux from IIO sysfs)
-    → KDE ScreenBrightness D-Bus API (SuppressIndicator flag)
+    → brightnessctl → /sys/class/backlight/<device>/brightness
 ```
 
-The daemon reads lux directly from the IIO sensor sysfs node and controls brightness through KDE's D-Bus API with the `SuppressIndicator` flag — the slider tracks smoothly with no OSD popups.
+The daemon reads lux directly from the IIO sensor sysfs node and writes brightness directly to the backlight sysfs device via `brightnessctl`.
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
-- **No OSD popups** — uses KDE `SetBrightness` with `SuppressIndicator` flag
 - **Imperceptible transitions** — 0.5% brightness steps every 0.25s
 - **Manual override** — respects user slider changes until ambient light shifts by ≥75% (or ≥5 lux absolute in low light)
-- **Smooth slider tracking** — KDE slider and display brightness stay perfectly in sync
+- **No desktop dependencies** — works on Hyprland and other non-KDE sessions
 - **Minimum brightness floor** — prevents black screen
 - **Auto-detects sensor** — IIO device number varies across reboots; found automatically
 
@@ -26,8 +27,8 @@ Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultu
 
 - **Kernel**: Asahi fairydust branch with `CONFIG_IIO_AOP_SENSOR_ALS=m`
 - **Firmware**: `apple/aop-als-cal.bin` in `/lib/firmware/` (see [Extracting Calibration](#extracting-calibration-data))
-- **Packages**: `python3-dbus`
-- **Desktop**: KDE Plasma 6+
+- **Packages**: none beyond Python 3 (`brightnessctl` recommended)
+- **Desktop**: any DE/WM with a backlight device (tested on Hyprland); `brightnessctl` installed
 
 ## Installation
 
@@ -84,16 +85,13 @@ The calibration data is device-specific (per-unit factory calibration), so you m
 
 ## Desktop Integration
 
-The daemon controls brightness through KDE's `SetBrightness` D-Bus method with the `SuppressIndicator` flag (`flag=1`). This means:
-- The KDE brightness slider tracks the display brightness in real time
-- No OSD (On-Screen Display) popup appears during automatic adjustments
-- Manual brightness changes via the slider are detected and respected
+The daemon sets brightness directly on the `apple-panel-bl` (or first available) backlight sysfs device via `brightnessctl`. Manual brightness changes (e.g. brightness keys bound to `brightnessctl`) are detected by comparing the current value against the daemon's last write; auto-brightness then pauses until ambient light changes by ≥75% (or ≥5 lux absolute in low light).
 
-If you change the slider manually, auto-brightness pauses until ambient light changes by ≥75%. This prevents the daemon from immediately overriding your preference.
+No KDE components or D-Bus APIs are required.
 
 ## Customizing the Brightness Curve
 
-Edit the `LUX_CURVE` table in `auto-brightness`. Values are percentages of KDE's brightness range (0–10000):
+Edit the `LUX_CURVE` table in `auto-brightness`. Values are percentages of the normalized brightness range (0–10000):
 
 ```python
 LUX_CURVE = [
@@ -117,14 +115,15 @@ Values are linearly interpolated between points.
 | Parameter | Default | Description |
 |-----------|---------|-------------|
 | `POLL_INTERVAL` | 0.25s | How often to read the sensor |
-| `SMOOTH_STEP` | 50 | KDE brightness units per cycle (0.5% of 10000) |
+| `SMOOTH_STEP` | 50 | Brightness units per cycle (0.5% of 10000) |
 | `LUX_CHANGE_PCT` | 75% | Lux change to resume after manual override |
 | `LUX_CHANGE_MIN` | 5 | Minimum absolute lux change (low-light) |
-| `MIN_BRIGHTNESS` | 200 | Floor brightness (KDE units out of 10000) |
+| `MIN_BRIGHTNESS` | 200 | Floor brightness (units out of 10000) |
 
 ## Tested Hardware
 
-- MacBook Air 15" M2 (J415) — VD6286 sensor, Asahi Fedora 42, KDE 6.6
+- This fork: MacBook Air 13" M2 (J413) — VD6286 sensor, Fedora Asahi Remix 45, Hyprland
+- MacBook Air 15" M2 (J415) — VD6286 sensor, Asahi Fedora 42, KDE 6.6 (upstream)
 
 ## Troubleshooting
 
@@ -132,7 +131,7 @@ Values are linearly interpolated between points.
 
 **Daemon crash-loops after reboot**: The IIO device number may change. The daemon auto-detects it, but if the `aop_als` module loads late, the daemon will retry every 5 seconds (`Restart=always`).
 
-**Brightness doesn't change**: Make sure KDE Plasma is running. Check `systemctl --user status auto-brightness` and `journalctl --user -u auto-brightness` for errors.
+**Brightness doesn't change**: Check `systemctl --user status auto-brightness` and `journalctl --user -u auto-brightness` for errors.
 
 **Manual slider ignored**: The daemon detects slider changes and enters manual override mode. It resumes auto-brightness when ambient light changes by ≥75%.
 

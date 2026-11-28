@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
 """
 auto-brightness — Ambient Light Sensor auto-brightness for Asahi Linux
+(brightnessctl port of https://github.com/juicecultus/asahi-auto-brightness)
 
-Controls display brightness through KDE's ScreenBrightness D-Bus API
-with SuppressIndicator flag (no OSD popups). Reads lux directly from
-the IIO sensor sysfs node for low latency.
+Controls display brightness through the sysfs backlight interface via
+`brightnessctl`, instead of KDE's ScreenBrightness D-Bus API — suitable for
+non-KDE desktops (e.g. Hyprland). Reads lux directly from the IIO sensor
+sysfs node.
 
-Architecture:
-  - KDE D-Bus with flag=1 (SuppressIndicator): slider tracks smoothly,
-    no OSD popups, no conflict with powerdevil
+Changes from upstream:
+  - KDE D-Bus (org.kde.ScreenBrightness) replaced with sysfs via brightnessctl
+  - Single backlight device is auto-detected from /sys/class/backlight
+  - Brightness is normalized to 0..10000 internally, same as upstream, and
+    scaled to the device's max_brightness on write
+
+Original architecture (see upstream README):
   - One brightness step per poll cycle: imperceptible transitions
-  - Manual override: respects user slider changes until ambient light
-    shifts by ≥50% (or ≥5 lux absolute in low light)
+  - Manual override: respects user brightness changes until ambient light
+    shifts by >=75% (or >=5 lux absolute in low light)
   - Reads lux directly from IIO sysfs (no iio-sensor-proxy dependency)
 
 Designed for Apple Silicon laptops running Asahi Linux with the VD6286
@@ -23,13 +29,12 @@ Usage:
 
 Requires:
   - Kernel with aop_als module (IIO ALS sensor)
-  - KDE Plasma 6+ (provides org.kde.ScreenBrightness on session bus)
-  - python3-dbus
+  - brightnessctl
 """
 
-import dbus
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -37,20 +42,22 @@ import time
 # Hardware paths
 # ---------------------------------------------------------------------------
 
-SENSOR_FILE = None  # auto-detected at startup
+SENSOR_FILE = None       # auto-detected at startup
+BACKLIGHT_DIR = None     # auto-detected at startup
 
 # ---------------------------------------------------------------------------
 # Tuning constants
 # ---------------------------------------------------------------------------
 
 POLL_INTERVAL = 0.25        # seconds between sensor reads
-SMOOTH_STEP = 50            # KDE brightness units per cycle (0.5% of 10000)
+SMOOTH_STEP = 50            # brightness units per cycle (0.5% of 10000)
 
 LUX_CHANGE_PCT = 75         # % lux change to resume after manual override
 LUX_CHANGE_MIN = 5          # absolute lux change minimum (for dark conditions)
 
-MIN_BRIGHTNESS = 200        # floor (KDE units out of 10000)
-MAX_BRIGHTNESS = 10000
+MIN_BRIGHTNESS = 200        # floor (units of 10000)
+MAX_BRIGHTNESS = 10000   # normalized scale
+DEVICE_MAX = 1           # actual max_brightness of the backlight device
 
 # Lux → brightness % curve (linearly interpolated)
 LUX_CURVE = [
@@ -79,32 +86,26 @@ def read_lux():
         return None
 
 # ---------------------------------------------------------------------------
-# KDE D-Bus brightness control
+# Backlight control (sysfs + brightnessctl)
 # ---------------------------------------------------------------------------
 
-def kde_connect():
-    """Create persistent KDE D-Bus proxy objects."""
-    bus = dbus.SessionBus()
-    obj = bus.get_object(
-        "org.kde.ScreenBrightness",
-        "/org/kde/ScreenBrightness/display0",
-    )
-    display = dbus.Interface(obj, "org.kde.ScreenBrightness.Display")
-    props = dbus.Interface(obj, "org.freedesktop.DBus.Properties")
-    return display, props
-
-def kde_get(props):
-    """Read current brightness from KDE (returns int or None)."""
+def backlight_get():
+    """Read current brightness, normalized to 0..10000."""
     try:
-        return int(props.Get("org.kde.ScreenBrightness.Display", "Brightness"))
+        with open(os.path.join(BACKLIGHT_DIR, "brightness")) as f:
+            raw = int(f.read().strip())
+        return round(raw * 10000 / DEVICE_MAX)
     except Exception:
         return None
 
-def kde_set(display, val):
-    """Set brightness via KDE D-Bus with SuppressIndicator (no OSD)."""
-    val = max(MIN_BRIGHTNESS, min(int(val), MAX_BRIGHTNESS))
+def backlight_set(value):
+    """Set brightness. Value in 0..10000 normalized units."""
+    value = max(MIN_BRIGHTNESS, min(int(value), MAX_BRIGHTNESS))
+    raw = round(value * DEVICE_MAX / 10000)
     try:
-        display.SetBrightness(dbus.Int32(val), dbus.UInt32(1))
+        subprocess.run(["brightnessctl", "set", str(raw)],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       check=True)
     except Exception:
         pass
 
@@ -113,7 +114,7 @@ def kde_set(display, val):
 # ---------------------------------------------------------------------------
 
 def lux_to_brightness(lux):
-    """Map a lux value to KDE brightness units (0–10000) via LUX_CURVE."""
+    """Map a lux value to brightness units (0–10000) via LUX_CURVE."""
     if lux <= LUX_CURVE[0][0]:
         pct = LUX_CURVE[0][1]
     elif lux >= LUX_CURVE[-1][0]:
@@ -144,7 +145,7 @@ def lux_changed_enough(current_lux, override_lux):
     return (delta * 100 / override_lux) >= LUX_CHANGE_PCT
 
 # ---------------------------------------------------------------------------
-# Main loop
+# Auto-detection
 # ---------------------------------------------------------------------------
 
 def find_sensor():
@@ -163,30 +164,57 @@ def find_sensor():
             return lux_file, name
     return None, None
 
+def find_backlight():
+    """Pick the first backlight device, preferring apple-panel-bl."""
+    import glob
+    devs = sorted(glob.glob("/sys/class/backlight/*"))
+    for d in devs:
+        if os.path.basename(d) == "apple-panel-bl":
+            return d
+    return devs[0] if devs else None
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+
 def main():
-    global SENSOR_FILE
+    global SENSOR_FILE, BACKLIGHT_DIR, DEVICE_MAX
+
     sensor_path, sensor_name = find_sensor()
     if sensor_path is None:
         print("auto-brightness: no IIO illuminance sensor found", flush=True)
         sys.exit(1)
     SENSOR_FILE = sensor_path
-    print(f"auto-brightness: found sensor '{sensor_name}' at {sensor_path}", flush=True)
+    print(f"auto-brightness: found sensor '{sensor_name}' at {sensor_path}",
+          flush=True)
 
-    display, props = kde_connect()
+    BACKLIGHT_DIR = find_backlight()
+    if BACKLIGHT_DIR is None:
+        print("auto-brightness: no backlight device found", flush=True)
+        sys.exit(1)
+    try:
+        with open(os.path.join(BACKLIGHT_DIR, "max_brightness")) as f:
+            DEVICE_MAX = int(f.read().strip())
+    except Exception as e:
+        print(f"auto-brightness: cannot read max_brightness: {e}", flush=True)
+        sys.exit(1)
+    print(f"auto-brightness: backlight {os.path.basename(BACKLIGHT_DIR)} "
+          f"(max={DEVICE_MAX})", flush=True)
 
-    current = kde_get(props)
+    current = backlight_get()
     if current is None:
-        print("auto-brightness: cannot read KDE brightness, exiting", flush=True)
+        print("auto-brightness: cannot read backlight brightness, exiting",
+              flush=True)
         sys.exit(1)
 
-    print(f"auto-brightness: KDE D-Bus (SuppressIndicator), "
+    print(f"auto-brightness: sysfs/brightnessctl backend, "
           f"step={SMOOTH_STEP}, poll={POLL_INTERVAL}s, "
           f"initial={current}/10000", flush=True)
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    last_set = current          # what WE last set via D-Bus
+    last_set = current          # what WE last set
     manual_override = False
     override_lux = 0
     idle_cycles = 0             # how many cycles we've been at target
@@ -201,14 +229,13 @@ def main():
         target = lux_to_brightness(lux)
 
         # Only check for manual override when idle (at target for a while).
-        # During active ramping, powerdevil interferes with readback so we
-        # trust our own internal position and never read KDE brightness.
+        # During active ramping we trust our own internal position.
         if idle_cycles >= 4:
-            actual = kde_get(props)
+            actual = backlight_get()
             if actual is not None and abs(actual - last_set) > SMOOTH_STEP * 3:
                 if not manual_override:
                     print(f"auto-brightness: manual override "
-                          f"(ours={last_set}, slider={actual})", flush=True)
+                          f"(ours={last_set}, user={actual})", flush=True)
                 manual_override = True
                 override_lux = lux
                 current = actual
@@ -219,9 +246,7 @@ def main():
         # In manual override: wait for significant lux change
         if manual_override:
             if lux_changed_enough(lux, override_lux):
-                # Re-read KDE brightness FIRST so we ramp from the
-                # user's current position, not our stale internal value.
-                actual = kde_get(props)
+                actual = backlight_get()
                 if actual is not None:
                     current = actual
                     last_set = actual
@@ -244,7 +269,7 @@ def main():
         else:
             current = max(current - SMOOTH_STEP, target)
 
-        kde_set(display, current)
+        backlight_set(current)
         last_set = current
 
 
