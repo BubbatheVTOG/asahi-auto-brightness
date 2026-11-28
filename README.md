@@ -9,7 +9,7 @@ Automatic display brightness based on the ambient light sensor (ALS) for Apple S
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
 
-Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and other Apple Silicon laptops, driven by the `aop_als` kernel module from the [Asahi fairydust](https://github.com/AsahiLinux/linux/tree/fairydust) kernel.
+Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and other Apple Silicon laptops, driven by the `aop_als` kernel module in the [Asahi kernel](https://github.com/AsahiLinux/linux) (regular Fedora Asahi Remix kernels 6.19 and newer; no custom kernel branch is required).
 
 ## How It Works
 
@@ -91,7 +91,7 @@ systemctl --user status auto-brightness
 
 The ALS sensor requires factory calibration data from macOS. Without this calibration file, the ALS sensor will report **0 lux**. The calibration data is device-specific (per-unit factory calibration), so it must come from your own machine — there is no shared blob to download.
 
-The kernel driver (`aop_als`, Asahi `fairydust` branch) requests the firmware by name `apple/aop-als-cal.bin`, and the Linux firmware loader resolves that under `/lib/firmware/`. Two supported paths produce that file.
+The kernel driver (`aop_als`, regular Asahi kernel 6.19+) requests the firmware by name `apple/aop-als-cal.bin`, and the Linux firmware loader resolves that under `/lib/firmware/`. Two supported paths produce that file.
 
 ### Path A — Official Asahi installer (recommended)
 
