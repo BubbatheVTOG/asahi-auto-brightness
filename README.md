@@ -4,7 +4,7 @@ Automatic display brightness based on the ambient light sensor (ALS) for Apple S
 
 > **Fork note:** this fork makes three changes against upstream:
 > 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
-> 2. **Control loop:** fixed 50-units-per-250ms ramp → first-order proportional controller (EWMA-smoothed lux, proportional step, clamped, with deadband), so it tracks ambient changes in ~1–2 s with no overshoot. Exact-zero lux samples are treated as sensor errors and never drive the backlight down.
+> 2. **Control loop:** fixed 50-units-per-250ms ramp → first-order proportional controller (EWMA-smoothed lux, proportional step, clamped, with deadband), so it tracks ambient changes in ~1–2 s with no overshoot. **0 lux is a valid dark reading** and the curve maps it to the floor brightness; manual brightness changes set a relative preference instead of pausing auto-brightness.
 > 3. **Refactor & tests:** tuning constants live in an immutable `Config` dataclass and all control math is pure, with deterministic tests in `tests/`.
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
@@ -19,15 +19,30 @@ VD6286 sensor → aop_als kernel module → IIO sysfs
     → /sys/class/backlight/<device>/brightness (brightnessctl fallback)
 ```
 
-The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, maps it to a target brightness through a piecewise-linear curve, and drives the backlight with a proportional step each 100 ms tick. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl`.
+The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, maps it to a target brightness through a piecewise-linear curve, and drives the backlight with a proportional step each 100 ms tick. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl -d <device>` (explicit device selection so the right backlight is addressed).
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
 - **Fast, smooth transitions** — proportional control (≈2s settle on full-scale changes), no visible stepping, no overshoot
-- **Sensor-glitch tolerant** — zero-lux reads (e.g. stuck VD6286) are ignored instead of dimming the screen
-- **Manual override** — respects user slider changes until ambient light shifts by ≥75% (or ≥5 lux absolute in low light)
+- **Manual adjustments set a preference, not a pause** — turning the brightness up or down records an additive offset from the curve (bounded only to the output range, so any setting is respected); ambient changes keep tracking along the curve, preserving your relative preference
+- **0 lux is a valid dark reading** — the curve maps it to the floor; no special-cased zero-lux rejection
 - **No desktop dependencies** — works on Hyprland and other non-KDE sessions
 - **Minimum brightness floor** — prevents black screen
 - **Auto-detects sensor** — IIO device number varies across reboots; found automatically
+
+## Manual adjustments and preference tracking
+
+Turning brightness up or down (brightness keys, a slider, or `brightnessctl`) does **not** pause auto-brightness. Instead the daemon records a **preference offset**: the difference between what you set and the curve's target for the current ambient light.
+
+- The offset is **additive** to the curve target: `target = curve(lux) + pref_offset`, so when the room brightens or dims, brightness keeps tracking the curve *relative* to your preference. If you like the screen ~20% brighter than the curve at the current light level, you keep being ~20% brighter as the light changes.
+- The offset is **bounded only to the output range** — it is clamped to ±100% of the normalized range, and the written brightness is then clamped to `[floor, NORM_MAX]`. There is no artificial cap that would gradually undo an extreme manual setting: whatever you choose is respected, with only the floor/max output clamp applied. A manual adjustment to the floor in a bright room, or to maximum in a dim room, is held (the auto target saturates at the floor/max and resumes tracking the curve relative to your preference once ambient moves away from the saturation point).
+- The offset lives in **memory only** — it is not persisted to disk. Restarting the daemon resets it.
+- On **startup**, before the first valid lux sample, the daemon **anchors** the offset to your current backlight brightness (it reads the live brightness and the curve's target at the first lux sample and sets `pref_offset = current - curve_target`). This means restarting the daemon never immediately changes your last brightness: your screen stays where it was, and only subsequent ambient changes move it, continuing to track the curve relative to that anchored preference. Because the anchor is unbounded, a restart at an extreme brightness (e.g. at the floor) is preserved too — the floor/max output clamp only ever applies to the *written* value, never to the stored offset.
+
+User adjustments are detected every tick (during ramps and while parked) by comparing the **raw** live backlight against the raw value of the daemon's last successful write. The user is assumed to have adjusted brightness only when the raw reading differs by `>= manual_raw_delta` raw steps (default 2). A single raw step — the rounding of the daemon's own write, or readback jitter — is not flagged, so the daemon's own writes are never mistaken for manual input, and a one-raw-step manual nudge is still absorbed by the auto loop rather than ignored. This makes the detection independent of `max_raw` (no fixed normalized-unit threshold): it scales correctly across devices.
+
+## Zero lux
+
+A 0 lux reading is treated as a valid dark reading, not a sensor error. The `LUX_CURVE` maps 0 lux to 2% brightness (the floor), so in the dark the screen dims to the floor — relative to any preference offset you've set (e.g. +500 over the curve lands at `clamp(200 + 500, floor, NORM_MAX)` = 700 in the dark). A sensor that is stuck at zero (for example, a missing calibration file) therefore holds the screen at the floor (or floor + preference) in the dark — it does not drive the screen black, and it does not pause auto-brightness. See [Troubleshooting](#troubleshooting) for the stuck-at-zero case.
 
 ## Prerequisites
 
@@ -91,7 +106,7 @@ The calibration data is device-specific (per-unit factory calibration), so you m
 
 ## Desktop Integration
 
-The daemon sets brightness directly on the `apple-panel-bl` (or first available) backlight sysfs device via `brightnessctl`. Manual brightness changes (e.g. brightness keys bound to `brightnessctl`) are detected by comparing the current value against the daemon's last write; auto-brightness then pauses until ambient light changes by ≥75% (or ≥5 lux absolute in low light).
+The daemon sets brightness directly on the `apple-panel-bl` (or first available) backlight sysfs device, via sysfs writes or `brightnessctl -d <device>`. Manual brightness changes (e.g. brightness keys bound to `brightnessctl`) are detected by comparing the current value against the daemon's last successful write; auto-brightness then records the difference as a preference offset and continues tracking the curve relative to that preference.
 
 No KDE components or D-Bus APIs are required.
 
@@ -148,11 +163,9 @@ All tuning lives in the frozen `Config` dataclass. The first three are overridab
 | `max_step` | 800 | — | Max change per tick (8% of range) |
 | `deadband` | 10 | — | No write when within this of the target |
 | `floor` | 200 | — | Floor brightness (units out of 10000) |
-| `override_delta` | 150 | — | External change (units) counted as user input |
-| `resume_pct` | 75% | — | Lux change to resume after manual override |
-| `resume_min_lux` | 5 | — | Minimum absolute lux change (low-light) |
-| `zero_limit` | 20 | — | Consecutive zero samples (~2s) before holding |
-| `zero_log_every` | 100 | — | Log sustained-zero status every N ticks |
+| `manual_raw_delta` | 2 | — | Raw steps the live backlight must differ from the daemon's last write to count as user input (≥2 avoids quantization noise; one raw step is not flagged) |
+
+The preference offset is clamped to ±`NORM_MAX` (the full normalized range) and is not separately configurable; the written brightness is then clamped to `[floor, NORM_MAX]`.
 
 ## Tested Hardware
 
@@ -161,13 +174,13 @@ All tuning lives in the frozen `Config` dataclass. The first three are overridab
 
 ## Troubleshooting
 
-**Brightness never changes and the log says "sustained zero-lux"**: the ALS reports 0 — usually a missing or wrong calibration file. Re-extract from macOS (see [Extracting Calibration Data](#extracting-calibration-data)). Note: this fork treats zero-lux readings as sensor errors and *holds* brightness rather than dimming, so a bad calibration file means "no auto-adjustment", not a dark screen.
+**Brightness stays at the floor and the room is dark**: the ALS is reading 0 lux. This is a valid dark reading — the curve maps 0 lux to the floor (2%). If the room is genuinely dark, this is correct. If the room is lit, the sensor is stuck at zero, usually a missing or wrong calibration file. Re-extract from macOS (see [Extracting Calibration Data](#extracting-calibration-data)).
 
 **Daemon crash-loops after reboot**: The IIO device number may change. The daemon auto-detects it, but if the `aop_als` module loads late, the daemon will retry every 5 seconds (`Restart=always`).
 
 **Brightness doesn't change**: Check `systemctl --user status auto-brightness` and `journalctl --user -u auto-brightness` for errors.
 
-**Manual slider ignored**: The daemon detects slider changes and enters manual override mode. It resumes auto-brightness when ambient light changes by ≥75%.
+**Restarting the daemon changed my brightness**: It should not. On startup the daemon anchors its preference offset to your current backlight so the first auto tick targets (approximately) your current brightness; only subsequent ambient changes move it. If you see an immediate jump on restart, check that the sensor is reporting a valid lux value at startup.
 
 ## License
 

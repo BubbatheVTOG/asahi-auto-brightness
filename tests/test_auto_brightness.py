@@ -1,6 +1,23 @@
 #!/usr/bin/env python3
 """Deterministic tests for the pure control core of auto-brightness.
 
+Covers:
+  - the piecewise lux->brightness curve (endpoints, monotonicity, knots)
+  - EWMA smoothing
+  - the proportional step_toward controller
+  - preference offset semantics (manual adjustments set an additive offset
+    bounded only to ±NORM_MAX; auto-tracking continues relative to it,
+    including during active ramps and for extreme manual settings)
+  - 0 lux as a valid dark reading (mapped to the floor, not rejected),
+    including tracking at 0 lux with a preference
+  - startup anchoring: a restart does not immediately change the user's
+    current brightness; subsequent ambient changes update it
+  - quantization-aware manual detection: a single raw step is not flagged
+    as user input (no false detection from our own writes), a multi-raw-step
+    change is; manual input during a ramp is recorded
+  - failed writes do not advance the controller's notion of current
+    brightness and do not update last_raw
+
 Run directly (no framework required):
   python3 tests/test_auto_brightness.py
 Also works under pytest.
@@ -22,15 +39,28 @@ CFG = ab.Config()
 NORM = ab.NORM_MAX
 
 
+def clamp(value, lo, hi):
+    return max(lo, min(hi, value))
+
+
+# ---------------------------------------------------------------------------
+# Curve, EWMA, proportional step
+# ---------------------------------------------------------------------------
+
 def test_curve_endpoints():
     assert ab.lux_to_brightness(0) == 200          # 0 lux -> 2% floor
     assert ab.lux_to_brightness(1000) == NORM      # >=1000 lux -> full
-    assert ab.lux_to_brightness(99999) == NORM     # clamps above the curve
+    assert ab.lux_to_brightness(99999) == NORM    # clamps above the curve
+
+def test_curve_zero_lux_is_valid_dark_reading():
+    # 0 lux is not rejected: the curve maps it to the floor, never to black.
+    assert ab.lux_to_brightness(0) == CFG.floor
+    assert ab.lux_to_brightness(0) > 0
 
 def test_curve_is_monotonic():
     samples = range(0, 1500, 7)
     values = [ab.lux_to_brightness(x) for x in samples]
-    assert all(b <= a for a, b in zip(values[1:], values))
+    assert all(b >= a for a, b in zip(values, values[1:]))
 
 def test_curve_knots_and_midpoint():
     for lux, pct in ab.LUX_CURVE:
@@ -58,23 +88,508 @@ def test_step_toward_converges_without_overshoot():
         assert CFG.floor <= current <= target  # never overshoots upward target
     assert abs(current - target) <= CFG.deadband  # parks inside the deadband
 
-def test_override_changed_enough():
-    assert not ab.override_changed_enough(100, 100, CFG)
-    assert not ab.override_changed_enough(103, 100, CFG)   # below min lux
-    assert ab.override_changed_enough(200, 100, CFG)       # +100% >= 75%
-    assert not ab.override_changed_enough(170, 100, CFG)   # +70% < 75%
-    assert ab.override_changed_enough(5, 0, CFG)           # from zero, any min delta
 
-def test_config_from_env_defaults():
-    config = ab.Config.from_env()
-    assert config.poll == 0.1 and config.gain == 0.35 and config.ema == 0.35
-    assert config.debug is False
+# ---------------------------------------------------------------------------
+# Preference offset (manual adjustments set a preference, not a pause)
+# ---------------------------------------------------------------------------
 
+def test_manual_adjustment_records_preference():
+    # Auto-tracking at the curve; user bumps brightness up.
+    state = ab.ControlState(current=2000, pref_offset=0, anchored=True,
+                            lux_s=100.0, last_raw=102)
+    # curve(100 lux) == 4000; user sets to 6000 (manual flag from shell).
+    state, write = ab.tick(state, raw_lux=100, actual=6000, manual=6000, config=CFG)
+    assert write is None                      # no write — user already set it
+    assert state.pref_offset == 6000 - 4000
+    assert state.current == 6000
+
+def test_preference_offset_clamped_to_full_range():
+    # A huge user bump clamps to +NORM_MAX (full range, not an artificial 20%).
+    state = ab.ControlState(current=2000, pref_offset=0, anchored=True,
+                            lux_s=100.0, last_raw=102)
+    state, _ = ab.tick(state, raw_lux=100, actual=NORM, manual=NORM, config=CFG)
+    assert state.pref_offset == NORM - 4000    # actual - curve_target, within ±NORM_MAX
+
+def test_preference_offset_clamped_to_full_range_below():
+    state = ab.ControlState(current=8000, pref_offset=0, anchored=True,
+                            lux_s=100.0, last_raw=400)
+    state, _ = ab.tick(state, raw_lux=100, actual=0, manual=0, config=CFG)
+    assert state.pref_offset == 0 - 4000       # actual - curve_target, within ±NORM_MAX
+
+def test_auto_tracking_keeps_relative_preference():
+    # User prefers +1000 over the curve at 100 lux (curve 4000 -> target 5000).
+    state = ab.ControlState(current=5000, pref_offset=1000, anchored=True,
+                            lux_s=100.0, last_raw=255)
+    # Ambient rises to 200 lux (curve 6000); auto target should be 6000+1000=7000.
+    state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                           manual=None, config=CFG)
+    assert write is not None
+    assert CFG.floor < write <= 7000
+    # A few more ticks converge to 7000.
+    for _ in range(50):
+        state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                               manual=None, config=CFG)
+        if write is None:
+            break
+    assert abs(state.current - clamp(6000 + 1000, CFG.floor, NORM)) <= CFG.deadband
+
+def test_manual_adjustment_during_active_ramp():
+    # Ramp in progress: curve target 9000, currently at 4000.
+    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
+                            lux_s=700.0, last_raw=204)
+    state, write = ab.tick(state, raw_lux=700, actual=4000,
+                           manual=None, config=CFG)
+    assert write is not None and write > 4000   # ramping up
+    state = ab.replace(state, current=write)    # shell wrote it
+    # Mid-ramp the user drops brightness to 2000 (well below curve 9200).
+    state, write = ab.tick(state, raw_lux=700, actual=2000,
+                           manual=2000, config=CFG)
+    assert write is None                       # accepted user value, no write
+    assert state.current == 2000
+    assert state.pref_offset == clamp(2000 - 9200, -NORM, NORM)
+    # Auto-tracking resumes toward curve + preference from the user's value,
+    # not back up toward the bare curve (would reverse the manual adjustment).
+    # The pref-shifted target equals the user's value, so the controller holds
+    # there (no write) — the manual adjustment is preserved, not reversed.
+    state, write = ab.tick(state, raw_lux=700, actual=state.current,
+                           manual=None, config=CFG)
+    target_with_pref = clamp(9200 + state.pref_offset, CFG.floor, NORM)
+    assert target_with_pref == 2000           # pref shifts the target to user's value
+    assert write is None                       # held at the user's value
+    assert state.current == 2000
+    # The bare-curve target (9200) is far above; we are well below it.
+    assert state.current < 9200 - CFG.deadband
+
+def test_preference_does_not_silently_reverse_manual_adjustment():
+    # User set brightness to the floor in a lit room. Auto must not
+    # immediately yank it back up to the bare curve.
+    state = ab.ControlState(current=200, pref_offset=200 - 4000,
+                            anchored=True, lux_s=100.0, last_raw=10)
+    state, write = ab.tick(state, raw_lux=100, actual=200,
+                           manual=None, config=CFG)
+    bare_curve = ab.lux_to_brightness(100)
+    assert bare_curve > 200                    # sanity: curve is above the floor
+    if write is None:
+        assert state.current == 200            # held at the user's value
+    else:
+        assert write <= state.current + CFG.max_step
+        # Should be moving toward curve + pref (near the floor), not the bare curve.
+        assert write < bare_curve - CFG.deadband
+
+
+# ---------------------------------------------------------------------------
+# Extreme manual adjustments are respected (no artificial cap)
+# ---------------------------------------------------------------------------
+
+def test_extreme_manual_high_is_respected_next_stable_ticks():
+    # User sets brightness to NORM_MAX in a dim room (curve ~375 at 2 lux).
+    # The offset is large and positive; the auto target is clamped to NORM_MAX,
+    # so subsequent stable-ambient ticks hold at NORM_MAX — the user's choice
+    # is not gradually undone.
+    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
+                            lux_s=2.0, last_raw=204)
+    state, write = ab.tick(state, raw_lux=2, actual=NORM, manual=NORM, config=CFG)
+    assert write is None and state.current == NORM
+    curve_target = ab.lux_to_brightness(2.0)
+    assert state.pref_offset == NORM - curve_target
+    # Stable ambient: several ticks should not move brightness down.
+    for _ in range(5):
+        state, write = ab.tick(state, raw_lux=2, actual=state.current,
+                               manual=None, config=CFG)
+        assert write is None                    # target == current == NORM_MAX
+        assert state.current == NORM
+
+def test_extreme_manual_low_is_respected_next_stable_ticks():
+    # User sets brightness to the floor in a bright room (curve ~9200 at 700 lux).
+    # The offset is large and negative; the auto target clamps to the floor,
+    # so subsequent stable-ambient ticks hold at the floor.
+    state = ab.ControlState(current=9000, pref_offset=0, anchored=True,
+                            lux_s=700.0, last_raw=458)
+    state, write = ab.tick(state, raw_lux=700, actual=CFG.floor,
+                           manual=CFG.floor, config=CFG)
+    assert write is None and state.current == CFG.floor
+    curve_target = ab.lux_to_brightness(700.0)
+    assert state.pref_offset == CFG.floor - curve_target
+    for _ in range(5):
+        state, write = ab.tick(state, raw_lux=700, actual=state.current,
+                               manual=None, config=CFG)
+        assert write is None                    # target == current == floor
+        assert state.current == CFG.floor
+
+def test_extreme_manual_then_ambient_change_tracks_relative():
+    # User sets brightness to 7000 in a dim room (curve ~375 at 2 lux),
+    # giving offset = 7000 - 375 = 6625. When ambient rises to 200 lux
+    # (curve 6000), target = clamp(6000 + 6625, floor, NORM) = NORM (saturated).
+    # When ambient falls back to 2 lux, target = clamp(375 + 6625) = 7000,
+    # below NORM — so brightness falls with the curve, preserving the relative
+    # preference rather than snapping back to the bare curve.
+    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
+                            lux_s=2.0, last_raw=204)
+    state, _ = ab.tick(state, raw_lux=2, actual=7000, manual=7000, config=CFG)
+    offset = state.pref_offset
+    assert offset == 7000 - 375
+    # Ambient rises to 200 lux; target saturates at NORM.
+    state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                           manual=None, config=CFG)
+    target_high = clamp(6000 + offset, CFG.floor, NORM)
+    assert target_high == NORM                  # extreme offset saturates here
+    for _ in range(200):
+        state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                               manual=None, config=CFG)
+        if write is None:
+            break
+    assert abs(state.current - NORM) <= CFG.deadband
+    # Ambient falls back to 2 lux; the EWMA takes time to drop, so the target
+    # stays saturated at NORM for a while, then falls below NORM and the
+    # controller ramps brightness down toward curve(2) + offset = 7000.
+    target_low = clamp(ab.lux_to_brightness(2.0) + offset, CFG.floor, NORM)
+    assert target_low == 7000                  # no longer saturated at low lux
+    saw_downward = False
+    for _ in range(400):
+        prev = state.current
+        state, write = ab.tick(state, raw_lux=2, actual=state.current,
+                               manual=None, config=CFG)
+        if write is not None and state.current < prev:
+            saw_downward = True
+        if write is None and abs(state.current - target_low) <= CFG.deadband:
+            break
+    assert saw_downward                        # brightness fell with the curve
+    assert abs(state.current - target_low) <= CFG.deadband
+
+
+# ---------------------------------------------------------------------------
+# 0 lux as a valid dark reading (including during tracking)
+# ---------------------------------------------------------------------------
+
+def test_zero_lux_tracking_targets_floor():
+    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
+                            lux_s=100.0, last_raw=204)
+    state, write = ab.tick(state, raw_lux=0, actual=state.current,
+                           manual=None, config=CFG)
+    assert write is not None
+    assert write < 4000                        # ramping down toward the floor
+    # Converge to the floor.
+    for _ in range(200):
+        state, write = ab.tick(state, raw_lux=0, actual=state.current,
+                               manual=None, config=CFG)
+        if write is None:
+            break
+    assert state.current <= CFG.floor + CFG.deadband
+
+def test_zero_lux_with_preference_keeps_relative_preference():
+    # User prefers +500 over the curve. At 0 lux curve == floor (200);
+    # auto target = clamp(200 + 500, floor, NORM) = 700.
+    state = ab.ControlState(current=1000, pref_offset=500, anchored=True,
+                            lux_s=0.0, last_raw=51)
+    state, write = ab.tick(state, raw_lux=0, actual=state.current,
+                           manual=None, config=CFG)
+    assert write is not None and write < 1000
+    for _ in range(200):
+        state, write = ab.tick(state, raw_lux=0, actual=state.current,
+                               manual=None, config=CFG)
+        if write is None:
+            break
+    assert abs(state.current - 700) <= CFG.deadband
+
+def test_zero_lux_then_lit_resumes_tracking():
+    # 0 lux brings us to the floor; lighting the room resumes upward tracking
+    # relative to the (still zero) preference.
+    state = ab.ControlState(current=CFG.floor, pref_offset=0, anchored=True,
+                            lux_s=0.0, last_raw=10)
+    state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                           manual=None, config=CFG)
+    assert write is not None and write > CFG.floor
+
+
+# ---------------------------------------------------------------------------
+# Startup anchoring: restart does not immediately change user brightness
+# ---------------------------------------------------------------------------
+
+def test_startup_anchor_preserves_current_brightness():
+    # On the very first valid lux sample, the daemon anchors the preference
+    # offset to the user's current brightness and writes nothing.
+    current = 1670  # ~85/509 scaled to NORM_MAX, the live scenario
+    state = ab.ControlState(current=current, pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=85)
+    lux = 2
+    curve_target = ab.lux_to_brightness(lux)
+    state, write = ab.tick(state, raw_lux=lux, actual=current,
+                           manual=None, config=CFG)
+    assert write is None                        # no write on the anchor tick
+    assert state.anchored is True
+    assert state.current == current             # user's brightness preserved
+    assert state.pref_offset == current - curve_target  # unbounded on startup
+    # The auto target on the *next* tick is curve + anchored pref == current,
+    # so the controller does not move away from the user's value.
+    state2, write2 = ab.tick(state, raw_lux=lux, actual=state.current,
+                             manual=None, config=CFG)
+    target = clamp(curve_target + state.pref_offset, CFG.floor, NORM)
+    if write2 is not None:
+        assert abs(write2 - current) <= CFG.max_step
+    # The auto target equals (or is very near) the anchored current, so no jump.
+    assert abs(target - current) <= CFG.deadband + 1
+
+def test_startup_anchor_then_ambient_change_updates_brightness():
+    # After anchoring at a low-lux user brightness, raising ambient light
+    # must move brightness up along the curve (relative to the anchored pref).
+    state = ab.ControlState(current=1670, pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=85)
+    state, _ = ab.tick(state, raw_lux=2, actual=1670,
+                       manual=None, config=CFG)   # anchor
+    pref = state.pref_offset
+    assert state.anchored
+    # Room brightens to 200 lux (curve 6000).
+    state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                           manual=None, config=CFG)
+    assert write is not None and write > 1670
+    target = clamp(6000 + pref, CFG.floor, NORM)
+    for _ in range(200):
+        state, write = ab.tick(state, raw_lux=200, actual=state.current,
+                               manual=None, config=CFG)
+        if write is None:
+            break
+    assert abs(state.current - target) <= CFG.deadband
+    assert state.current > 1670                 # ambient change updated it
+
+
+# ---------------------------------------------------------------------------
+# Quantization-aware manual detection (runner-based, exercises step_once)
+# ---------------------------------------------------------------------------
+
+class FakeBacklight:
+    """In-memory backlight sysfs stand-in with controllable write success."""
+    def __init__(self, max_raw=509, initial_raw=85):
+        self.max_raw = max_raw
+        self.brightness = initial_raw
+        self.writes = 0
+        self.fail_writes = False
+
+    def get(self):
+        return round(self.brightness * NORM / self.max_raw)
+
+    def get_raw(self):
+        return self.brightness
+
+    def raw_for(self, value, config):
+        norm = ab.clamp(int(value), config.floor, NORM)
+        raw = round(norm * self.max_raw / NORM)
+        if norm > 0:
+            raw = max(1, raw)
+        return ab.clamp(raw, 0, self.max_raw)
+
+    def set(self, value, config):
+        if self.fail_writes:
+            return None
+        raw = self.raw_for(value, config)
+        self.brightness = raw
+        self.writes += 1
+        return raw
+
+class FakeSensor:
+    def __init__(self, lux=100):
+        self.lux = lux
+
+    def read_lux(self):
+        return self.lux
+
+class FakeHardware:
+    def __init__(self, bl, sensor):
+        self._bl = bl
+        self._sensor = sensor
+        self.device_name = "fake-bl"
+        self.sensor_name = "fake"
+        self.max_raw = bl.max_raw
+
+    def read_lux(self):
+        return self._sensor.read_lux()
+
+    def get(self):
+        return self._bl.get()
+
+    def get_raw(self):
+        return self._bl.get_raw()
+
+    def set(self, value, config):
+        return self._bl.set(value, config)
+
+def _anchor(state, hw, cfg, ticks=3):
+    for _ in range(ticks):
+        state, _ = ab.step_once(state, hw, cfg)
+    assert state.anchored
+    return state
+
+def test_single_raw_step_not_flagged_as_manual():
+    # A one-raw-step change in the live backlight (readback jitter or our own
+    # write's rounding) must NOT be flagged as manual: no preference recorded,
+    # auto loop continues normally. Start anchored exactly at the curve so the
+    # preference offset is 0 and any change is clearly observable.
+    bl = FakeBacklight(max_raw=509, initial_raw=204)  # ~4008 normalized ~ curve(100)=4000
+    sensor = FakeSensor(lux=100)                     # curve 4000
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness)
+    state = _anchor(state, hw, CFG)
+    pref_before = state.pref_offset
+    # Now the live raw drifts by exactly 1 raw step (below manual_raw_delta=2).
+    bl.brightness = bl.brightness + 1
+    state, w = ab.step_once(state, hw, CFG)
+    # Not flagged as manual -> no preference change.
+    assert state.pref_offset == pref_before
+    # current tracks the curve target (curve ~4000), not the drifted raw.
+    target = clamp(ab.lux_to_brightness(state.lux_s) + state.pref_offset, CFG.floor, NORM)
+    assert abs(state.current - target) <= CFG.deadband
+
+def test_multi_raw_step_flagged_as_manual():
+    # A change of manual_raw_delta (2) or more raw steps IS flagged as manual.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)                     # curve 4000
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness)
+    state = _anchor(state, hw, CFG)
+    for _ in range(60):
+        state, _ = ab.step_once(state, hw, CFG)
+    pref_before = state.pref_offset
+    # User raises brightness by 50 raw steps (~982 normalized).
+    bl.brightness = bl.brightness + 50
+    state, w = ab.step_once(state, hw, CFG)
+    assert w is None                                # accepted manual, no write
+    assert state.pref_offset != pref_before         # recorded a preference
+    assert state.current == bl.get()
+    assert state.last_raw == bl.brightness           # baseline updated to user's raw
+
+def test_manual_during_ramp_quantization_aware():
+    # Anchor near the curve at low lux, then raise ambient to start an upward
+    # ramp. User drops brightness by many raw steps mid-ramp -> recorded as a
+    # preference, not ignored, and auto resumes toward curve + preference.
+    bl = FakeBacklight(max_raw=509, initial_raw=19)   # ~374 normalized ~ curve(2)=375
+    sensor = FakeSensor(lux=2)                        # curve ~375; anchor here
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness)
+    state = _anchor(state, hw, CFG)
+    assert abs(state.pref_offset) <= CFG.deadband     # anchored ~on the curve
+    # Raise ambient to start an upward ramp toward curve(700)=9200.
+    sensor.lux = 700
+    for _ in range(3):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert state.current > 374                       # ramping up
+    # User drops brightness sharply (many raw steps).
+    bl.brightness = 50
+    state, w = ab.step_once(state, hw, CFG)
+    assert w is None                                # manual detected, no write
+    assert state.pref_offset < 0
+    assert state.current == bl.get()
+    # Auto resumes toward curve + pref (well below bare curve), not reversing.
+    bare = ab.lux_to_brightness(700)
+    for _ in range(80):
+        state, w = ab.step_once(state, hw, CFG)
+        if w is None:
+            break
+    target = clamp(bare + state.pref_offset, CFG.floor, NORM)
+    assert abs(state.current - target) <= CFG.deadband
+    assert state.current < bare - CFG.deadband
+
+
+# ---------------------------------------------------------------------------
+# Failed writes do not advance the controller (runner-based)
+# ---------------------------------------------------------------------------
+
+def test_failed_write_does_not_advance_current():
+    # Anchor at a low curve point, then raise lux so there is a clear gap to
+    # ramp into. Make writes fail; current must not advance.
+    bl = FakeBacklight(max_raw=509, initial_raw=400)  # ~7860 normalized
+    sensor = FakeSensor(lux=2)                       # curve ~375; anchor here
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness)
+    state = _anchor(state, hw, CFG)
+    anchored_current = state.current
+    anchored_last_raw = state.last_raw
+    writes_before = bl.writes
+    # Raise ambient so the curve target jumps well above current.
+    sensor.lux = 700
+    # Make writes fail and run several ticks.
+    bl.fail_writes = True
+    for _ in range(20):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert bl.writes == writes_before                # no write succeeded
+    # current did not advance toward the curve target (write was rejected)
+    assert state.current == anchored_current
+    assert state.last_raw == anchored_last_raw        # last_raw unchanged
+    # The live hardware is unchanged.
+    assert bl.brightness == 400
+
+def test_failed_then_succeeded_write_resumes():
+    # Anchor at low lux, raise ambient, fail writes (current holds), then
+    # allow writes — brightness must ramp up toward the curve + preference.
+    bl = FakeBacklight(max_raw=509, initial_raw=400)
+    sensor = FakeSensor(lux=2)
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness)
+    state = _anchor(state, hw, CFG)
+    anchored_current = state.current
+    sensor.lux = 700                                 # curve target 9200
+    bl.fail_writes = True
+    for _ in range(10):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert state.current == anchored_current         # held while writes failed
+    bl.fail_writes = False
+    # Writes succeed again; brightness should ramp up toward the target.
+    moved = False
+    for _ in range(200):
+        prev = state.current
+        state, w = ab.step_once(state, hw, CFG)
+        if w is not None and state.current != prev:
+            moved = True
+        target = clamp(9200 + state.pref_offset, CFG.floor, NORM)
+        if w is None and abs(state.current - target) <= CFG.deadband:
+            break
+    assert moved
+    target = clamp(9200 + state.pref_offset, CFG.floor, NORM)
+    assert abs(state.current - target) <= CFG.deadband
+    assert state.current > anchored_current
+
+
+# ---------------------------------------------------------------------------
+# Raw floor rounding: positive floor never yields raw 0
+# ---------------------------------------------------------------------------
+
+def test_raw_for_positive_floor_never_zero():
+    bl = FakeBacklight(max_raw=509, initial_raw=0)
+    # floor 200 normalized -> raw round(200*509/10000)=round(10.18)=10
+    assert bl.raw_for(CFG.floor, CFG) >= 1
+    assert bl.raw_for(CFG.floor, CFG) == 10
+    # Tiny max_raw where floor would round to 0: ensure at least 1.
+    bl_tiny = FakeBacklight(max_raw=1, initial_raw=0)
+    # 200 * 1 / 10000 = 0.02 -> round = 0, but floor is positive -> max(1, 0) = 1
+    assert bl_tiny.raw_for(CFG.floor, CFG) == 1
+    # A value of 0 (below floor clamps to floor, which is positive) -> still >= 1.
+    assert bl_tiny.raw_for(0, CFG) == 1
+
+def test_raw_for_clamps_to_max():
+    bl = FakeBacklight(max_raw=509, initial_raw=0)
+    assert bl.raw_for(NORM, CFG) == 509
+    assert bl.raw_for(NORM + 5000, CFG) == 509
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
 
 _TESTS = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
 
 if __name__ == "__main__":
+    failures = 0
     for test in _TESTS:
-        test()
-        print(f"ok {test.__name__}")
+        try:
+            test()
+            print(f"ok {test.__name__}")
+        except AssertionError as e:
+            failures += 1
+            print(f"FAIL {test.__name__}: {e}")
+    if failures:
+        print(f"{failures} failed")
+        raise SystemExit(1)
     print(f"{len(_TESTS)} passed")

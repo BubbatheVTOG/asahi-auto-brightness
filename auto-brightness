@@ -15,12 +15,26 @@ Control loop (first-order, proportional):
   - each tick, brightness steps toward the target by gain * error, clamped to
     max_step per tick, with a deadband of no-op near the target
   - settle time for a large change is ~1-2s; no overshoot by construction
-  - exact-zero lux samples are treated as sensor errors (never ramps down on
-    a stuck-zero sensor); sustained zero readings are held and logged
+  - 0 lux is a valid dark reading: the curve maps it to the floor brightness;
+    a stuck-at-zero sensor simply holds the screen at the floor in the dark
 
-Manual override: if the user changes brightness externally (detected by
-comparing actual vs. last value we set), auto-brightness pauses until
-ambient lux shifts by >=resume_pct% (or >=resume_min_lux absolute).
+Manual adjustments set a preference, they do not pause auto-brightness:
+  - an additive offset from the curve is recorded when the user changes
+    brightness (detected every tick, during ramps and while idle). The offset
+    is bounded only to ±NORM_MAX so any manual setting is respected; the only
+    clamping is the output safety clamp to [floor, NORM_MAX].
+  - detection is quantization-aware: the user is assumed to have adjusted
+    brightness only when the live raw backlight differs from the raw of our
+    last successful write by >= manual_raw_delta raw steps (default 2). A
+    single raw step (our own write's rounding, or readback jitter) is not
+    flagged, so a one-raw-step manual nudge is still tracked by the auto loop
+    rather than recorded as a preference — small adjustments during a ramp
+    are not silently ignored, and our own writes never register as manual.
+  - the auto target becomes clamp(curve_target + pref_offset, floor, NORM_MAX),
+    so ambient shifts continue to move brightness along the curve, preserving
+    the user's relative preference
+  - on startup the offset is anchored to the current backlight so a restart
+    never immediately changes the user's last brightness
 
 Usage:
   auto-brightness [--debug]
@@ -40,10 +54,10 @@ import signal
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Optional
 
 NORM_MAX = 10000          # internal brightness scale (0..NORM_MAX)
-OVERRIDE_IDLE_TICKS = 4   # ticks parked at target before watching for user input
 
 # Lux -> brightness % curve (linearly interpolated between points)
 LUX_CURVE = (
@@ -68,11 +82,9 @@ class Config:
     max_step: int = 800        # max change per tick (8% of NORM_MAX)
     deadband: int = 10         # no write when within this of the target
     floor: int = 200           # minimum brightness (units of NORM_MAX)
-    override_delta: int = 150  # external change (units) counted as user input
-    resume_pct: int = 75       # % lux change to resume after manual override
-    resume_min_lux: int = 5    # absolute lux change minimum (dark rooms)
-    zero_limit: int = 20       # consecutive zero samples before holding
-    zero_log_every: int = 100  # log sustained-zero status every N ticks
+    manual_raw_delta: int = 2  # raw steps differing from our last write that
+                               # count as user input (>=2 avoids quantization
+                               # noise; a single raw step is not flagged)
     debug: bool = False
 
     @classmethod
@@ -88,6 +100,25 @@ class Config:
 # ---------------------------------------------------------------------------
 # Pure control core
 # ---------------------------------------------------------------------------
+
+@dataclass
+class ControlState:
+    """Mutable-by-replacement control state carried across ticks.
+
+    `current` is the brightness we believe is on the hardware (the last value
+    we successfully wrote, or the user's value we accepted). `pref_offset` is
+    the additive preference the user has expressed over the curve (clamped
+    only to ±NORM_MAX; the output safety clamp keeps writes in range).
+    `last_raw` is the raw backlight value of our last successful write, used
+    by the shell to detect user adjustments against raw quantization.
+    `lux_s` is the EWMA-smoothed lux, or None before the first valid sample.
+    """
+    current: int
+    pref_offset: int
+    anchored: bool
+    lux_s: Optional[float]
+    last_raw: Optional[int]
+
 
 def clamp(value, lo, hi):
     return max(lo, min(hi, value))
@@ -117,14 +148,53 @@ def step_toward(current, target, config):
     step = clamp(round(err * config.gain), -config.max_step, config.max_step)
     return clamp(current + step, config.floor, NORM_MAX)
 
-def override_changed_enough(raw_lux, override_lux, config):
-    """Has ambient light shifted enough to resume after a manual override?"""
-    delta = abs(raw_lux - override_lux)
-    if delta < config.resume_min_lux:
-        return False
-    if override_lux == 0:
-        return True
-    return (delta * 100 / override_lux) >= config.resume_pct
+def tick(state, raw_lux, actual, manual, config):
+    """One pure control tick.
+
+    Inputs:
+      raw_lux  — current lux sample (None on transient read failure)
+      actual   — live backlight normalized to 0..NORM_MAX (None on read
+                 failure); used only to anchor on the first valid sample
+      manual   — the user's new normalized brightness if the shell detected a
+                 manual adjustment (live raw differs from our last written raw
+                 by >= manual_raw_delta raw steps), else None
+
+    Returns (new_state, write_target) where write_target is the normalized
+    brightness to write or None to write nothing. The shell must update
+    last_raw to the raw it actually wrote on success; on write failure it
+    must restore state.current and leave last_raw unchanged.
+    """
+    if raw_lux is None:
+        return state, None  # transient sensor read error; hold state
+
+    # 0 lux is a valid dark reading; the curve maps it to the floor.
+    lux_s = ema(state.lux_s, raw_lux, config.ema)
+    curve_target = clamp(lux_to_brightness(lux_s), config.floor, NORM_MAX)
+
+    # First valid sample: anchor the preference to the user's current
+    # brightness so a restart never immediately changes it. No write.
+    if not state.anchored:
+        base = actual if actual is not None else state.current
+        pref_offset = base - curve_target
+        return replace(state, current=base, pref_offset=pref_offset,
+                       anchored=True, lux_s=lux_s), None
+
+    # User changed brightness (during a ramp or while parked): record the
+    # preference offset and accept the user's value. No write — the user
+    # already set it. The offset is clamped to ±NORM_MAX only so any manual
+    # setting is respected; the output safety clamp (below) keeps the
+    # written value within [floor, NORM_MAX].
+    if manual is not None:
+        pref_offset = clamp(manual - curve_target, -NORM_MAX, NORM_MAX)
+        return replace(state, current=manual, pref_offset=pref_offset,
+                       lux_s=lux_s), None
+
+    # Auto-track: ramp toward the curve shifted by the user's preference.
+    target = clamp(curve_target + state.pref_offset, config.floor, NORM_MAX)
+    new_value = step_toward(state.current, target, config)
+    if new_value == state.current:
+        return replace(state, lux_s=lux_s), None
+    return replace(state, current=new_value, lux_s=lux_s), new_value
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +210,10 @@ class Hardware:
         self.backlight_dir = backlight_dir
         self.max_raw = max_raw
         self.sysfs_write = sysfs_write
+
+    @property
+    def device_name(self):
+        return os.path.basename(self.backlight_dir)
 
     @property
     def brightness_path(self):
@@ -181,32 +255,55 @@ class Hardware:
         except (OSError, ValueError):
             return None
 
+    def get_raw(self):
+        """Current raw backlight brightness; None on failure."""
+        try:
+            return int(_read_file(self.brightness_path))
+        except (OSError, ValueError):
+            return None
+
     def get(self):
         """Current backlight brightness, normalized to 0..NORM_MAX; None on failure."""
-        try:
-            raw = int(_read_file(self.brightness_path))
-        except (OSError, ValueError):
+        raw = self.get_raw()
+        if raw is None:
             return None
         return round(raw * NORM_MAX / self.max_raw)
 
+    def raw_for(self, value, config):
+        """Raw backlight value for a normalized 0..NORM_MAX target.
+
+        Clamps to [floor, NORM_MAX] in normalized units, scales to raw, and
+        guarantees a positive floor never rounds to raw 0 (so a non-zero
+        floor always yields at least raw 1 on devices with max_raw >= 1).
+        """
+        norm = clamp(int(value), config.floor, NORM_MAX)
+        raw = round(norm * self.max_raw / NORM_MAX)
+        if norm > 0:
+            raw = max(1, raw)
+        return clamp(raw, 0, self.max_raw)
+
     def set(self, value, config):
-        """Set brightness. Value in 0..NORM_MAX normalized units."""
-        raw = round(clamp(int(value), config.floor, NORM_MAX) * self.max_raw / NORM_MAX)
+        """Set brightness. Value in 0..NORM_MAX normalized units.
+
+        Returns the raw value written on success, or None on failure.
+        """
+        raw = self.raw_for(value, config)
         if self.sysfs_write:
             try:
                 with open(self.brightness_path, "w") as f:
                     f.write(str(raw))
-                return
+                return raw
             except OSError:
                 # Session lost write access; fall back permanently.
                 self.sysfs_write = False
                 log("sysfs write failed, falling back to brightnessctl")
         try:
-            subprocess.run(["brightnessctl", "set", str(raw)],
+            subprocess.run(["brightnessctl", "-d", self.device_name, "set", str(raw)],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=True)
+            return raw
         except Exception:
-            pass
+            return None
 
 
 def _read_file(path):
@@ -231,7 +328,8 @@ def _find_sensor():
 def _find_backlight():
     env = os.environ.get("ALS_BACKLIGHT")
     if env:
-        return env
+        # Normalize trailing slash so basename resolves the device, not "".
+        return env.rstrip("/") or env
     devs = sorted(glob.glob("/sys/class/backlight/*"))
     for dev in devs:
         if os.path.basename(dev) == "apple-panel-bl":
@@ -251,6 +349,42 @@ def log(message):
 # Main loop
 # ---------------------------------------------------------------------------
 
+def step_once(state, hardware, config):
+    """Run one tick against the hardware. Returns (new_state, write_target).
+
+    Manual detection is quantization-aware: the user is assumed to have
+    adjusted brightness only when the live raw backlight differs from the raw
+    of our last successful write by >= config.manual_raw_delta raw steps. A
+    single raw step (our own write's rounding, or readback jitter) is not
+    flagged, so small manual nudge within one raw step is still tracked by the
+    auto loop, while a clear multi-step user change records a preference.
+    """
+    raw = hardware.read_lux()
+    actual = hardware.get()
+    live_raw = hardware.get_raw()
+
+    manual = None
+    if state.anchored and live_raw is not None and state.last_raw is not None:
+        if abs(live_raw - state.last_raw) >= config.manual_raw_delta:
+            manual = actual
+
+    prev_current = state.current
+    prev_last_raw = state.last_raw
+    state, write_target = tick(state, raw, actual, manual, config)
+    if write_target is None:
+        # User manual change: accept their raw as our new last_raw baseline.
+        if manual is not None and live_raw is not None:
+            state = replace(state, last_raw=live_raw)
+        return state, None
+    written_raw = hardware.set(write_target, config)
+    if written_raw is not None:
+        return replace(state, last_raw=written_raw), write_target
+    # Write failed: keep lux_s/pref_offset/anchored, do not advance current,
+    # and do not update last_raw.
+    state = replace(state, current=prev_current, last_raw=prev_last_raw)
+    log("backlight write failed; holding brightness")
+    return state, None
+
 def run(hardware, config):
     current = hardware.get()
     if current is None:
@@ -258,7 +392,7 @@ def run(hardware, config):
         sys.exit(1)
 
     log(f"sensor '{hardware.sensor_name}' at {hardware.sensor_path}")
-    log(f"backlight {os.path.basename(hardware.backlight_dir)} "
+    log(f"backlight {hardware.device_name} "
         f"(max={hardware.max_raw}, write={'sysfs' if hardware.sysfs_write else 'brightnessctl'})")
     log(f"poll={config.poll}s gain={config.gain} ema={config.ema} "
         f"max_step={config.max_step} deadband={config.deadband} initial={current}/{NORM_MAX}")
@@ -266,69 +400,16 @@ def run(hardware, config):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    last_set = current
-    manual_override = False
-    override_lux = 0
-    idle_cycles = 0
-    lux_s = None
-    zero_streak = 0
-
-    def dbg(state):
-        if config.debug:
-            log(f"tick lux_s={lux_s:.1f} target={target} cur={current} {state}")
+    state = ControlState(current=current, pref_offset=0, anchored=False,
+                         lux_s=None, last_raw=hardware.get_raw())
 
     while True:
         time.sleep(config.poll)
-
-        raw = hardware.read_lux()
-        if raw is None:
-            continue  # transient read error; hold state
-
-        # A zero reading in a normally-lit room is a stuck/reset sensor,
-        # not a dark room; never ramp down because of it.
-        if raw == 0:
-            zero_streak += 1
-            if zero_streak == config.zero_limit:
-                log("sustained zero-lux readings; holding brightness (sensor dark or stuck)")
-            elif zero_streak > config.zero_limit and zero_streak % config.zero_log_every == 0:
-                log("still reading 0 lux; brightness held")
-            continue
-        zero_streak = 0
-
-        lux_s = ema(lux_s, raw, config.ema)
-        target = clamp(lux_to_brightness(lux_s), config.floor, NORM_MAX)
-
-        # Parked at target: watch for the user changing brightness.
-        if idle_cycles >= OVERRIDE_IDLE_TICKS:
-            actual = hardware.get()
-            if actual is not None and abs(actual - last_set) > config.override_delta:
-                if not manual_override:
-                    log(f"manual override (ours={last_set}, user={actual})")
-                manual_override = True
-                override_lux = raw
-                current = last_set = actual
-                idle_cycles = 0
-                continue
-
-        if manual_override:
-            if not override_changed_enough(raw, override_lux, config):
-                dbg("manual override")
-                continue
-            actual = hardware.get()
-            if actual is not None:
-                current = last_set = actual
-            manual_override = False
-            log(f"resuming at {current}/{NORM_MAX} (lux {override_lux}->{raw})")
-
-        new_value = step_toward(current, target, config)
-        if new_value == current:
-            dbg("deadband")
-            idle_cycles = min(idle_cycles + 1, 100)
-            continue
-        idle_cycles = 0
-        hardware.set(new_value, config)
-        dbg(f"step={new_value - current}")
-        current = last_set = new_value
+        state, write_target = step_once(state, hardware, config)
+        if config.debug:
+            lux_str = f"{state.lux_s:.1f}" if state.lux_s is not None else "-"
+            log(f"tick lux_s={lux_str} cur={state.current} "
+                f"pref={state.pref_offset:+d} write={write_target}")
 
 
 def main():
