@@ -1,37 +1,39 @@
 #!/usr/bin/env python3
 """
 auto-brightness — Ambient Light Sensor auto-brightness for Asahi Linux
-(brightnessctl port of https://github.com/juicecultus/asahi-auto-brightness)
+(brightnessctl/sysfs port of https://github.com/juicecultus/asahi-auto-brightness)
 
-Controls display brightness through the sysfs backlight interface via
-`brightnessctl`, instead of KDE's ScreenBrightness D-Bus API — suitable for
-non-KDE desktops (e.g. Hyprland). Reads lux directly from the IIO sensor
-sysfs node.
+Reads lux from the IIO sysfs node, maps it to a brightness target via a
+piecewise-linear curve, and drives the backlight through:
 
-Changes from upstream:
-  - KDE D-Bus (org.kde.ScreenBrightness) replaced with sysfs via brightnessctl
-  - Single backlight device is auto-detected from /sys/class/backlight
-  - Brightness is normalized to 0..10000 internally, same as upstream, and
-    scaled to the device's max_brightness on write
+  - direct sysfs writes to /sys/class/backlight/<dev>/brightness (preferred;
+    one write() per update), or
+  - brightnessctl as a fallback if the sysfs node is not writable.
 
-Original architecture (see upstream README):
-  - One brightness step per poll cycle: imperceptible transitions
-  - Manual override: respects user brightness changes until ambient light
-    shifts by >=75% (or >=5 lux absolute in low light)
-  - Reads lux directly from IIO sysfs (no iio-sensor-proxy dependency)
+Control loop (first-order, proportional):
+  - lux is smoothed with an EWMA (EMA_ALPHA) to reject sensor noise
+  - each tick, brightness steps toward the target by STEP_GAIN * error,
+    clamped to MAX_STEP per tick, with a DEADBAND of no-op near the target
+  - settle time for a large change is ~1-2s; no overshoot by construction
+  - exact-zero lux samples are treated as sensor errors (never ramps down on
+    a stuck-zero sensor); sustained zero readings are held and logged
 
-Designed for Apple Silicon laptops running Asahi Linux with the VD6286
-ALS sensor driven by the aop_als kernel module.
+Manual override: if the user changes brightness externally (detected by
+comparing actual vs. last value we set), auto-brightness pauses until
+ambient lux shifts by >=LUX_CHANGE_PCT% (or >=LUX_CHANGE_MIN absolute).
 
 Usage:
-  auto-brightness                              # run in foreground
-  systemctl --user start auto-brightness       # via systemd
+  auto-brightness [--debug]
 
-Requires:
-  - Kernel with aop_als module (IIO ALS sensor)
-  - brightnessctl
+Environment overrides (mainly for testing):
+  ALS_SENSOR       - path to the IIO in_illuminance_input file
+  ALS_BACKLIGHT    - path to the backlight sysfs directory
+  AB_POLL          - poll interval in seconds (default 0.1)
+  AB_GAIN          - proportional gain per tick (default 0.35)
+  AB_EMA           - EWMA alpha for lux smoothing (default 0.35)
 """
 
+import argparse
 import os
 import signal
 import subprocess
@@ -39,25 +41,24 @@ import sys
 import time
 
 # ---------------------------------------------------------------------------
-# Hardware paths
-# ---------------------------------------------------------------------------
-
-SENSOR_FILE = None       # auto-detected at startup
-BACKLIGHT_DIR = None     # auto-detected at startup
-
-# ---------------------------------------------------------------------------
 # Tuning constants
 # ---------------------------------------------------------------------------
 
-POLL_INTERVAL = 0.25        # seconds between sensor reads
-SMOOTH_STEP = 50            # brightness units per cycle (0.5% of 10000)
+POLL_INTERVAL = float(os.environ.get("AB_POLL", "0.1"))   # seconds between reads
+EMA_ALPHA     = float(os.environ.get("AB_EMA", "0.35"))   # lux EWMA weight (new sample)
+STEP_GAIN     = float(os.environ.get("AB_GAIN", "0.35"))  # proportional gain per tick
+MAX_STEP      = 800          # max change per tick (8% of 10000)
+DEADBAND      = 10           # units of 10000; no write if within this of target
 
-LUX_CHANGE_PCT = 75         # % lux change to resume after manual override
-LUX_CHANGE_MIN = 5          # absolute lux change minimum (for dark conditions)
+LUX_CHANGE_PCT = 75          # % lux change to resume after manual override
+LUX_CHANGE_MIN = 5           # absolute lux change minimum (for dark conditions)
 
-MIN_BRIGHTNESS = 200        # floor (units of 10000)
-MAX_BRIGHTNESS = 10000   # normalized scale
-DEVICE_MAX = 1           # actual max_brightness of the backlight device
+ZERO_LUX_LIMIT = 20          # consecutive zero samples (~2s) before holding
+ZERO_LOG_EVERY = 100         # log sustained-zero status every ~10s
+
+MIN_BRIGHTNESS = 200         # floor (units of 10000)
+MAX_BRIGHTNESS = 10000       # normalized scale
+DEVICE_MAX = 1               # actual max_brightness of the backlight device
 
 # Lux → brightness % curve (linearly interpolated)
 LUX_CURVE = [
@@ -73,48 +74,78 @@ LUX_CURVE = [
     (1000, 100),
 ]
 
+SENSOR_FILE = None           # auto-detected (or $ALS_SENSOR)
+BACKLIGHT_DIR = None         # auto-detected (or $ALS_BACKLIGHT)
+USE_SYSFS_WRITE = False      # determined at startup
+DEBUG = False
+
 # ---------------------------------------------------------------------------
-# Sysfs lux reader
+# Sysfs helpers
 # ---------------------------------------------------------------------------
 
-def read_lux():
-    """Read lux from IIO sensor sysfs (returns int or None)."""
+def read_lux_raw():
     try:
         with open(SENSOR_FILE, "r") as f:
             return int(f.read().strip())
     except Exception:
         return None
 
-# ---------------------------------------------------------------------------
-# Backlight control (sysfs + brightnessctl)
-# ---------------------------------------------------------------------------
+def sysfs_brightness_path():
+    return os.path.join(BACKLIGHT_DIR, "brightness")
 
 def backlight_get():
     """Read current brightness, normalized to 0..10000."""
     try:
-        with open(os.path.join(BACKLIGHT_DIR, "brightness")) as f:
+        with open(sysfs_brightness_path()) as f:
             raw = int(f.read().strip())
         return round(raw * 10000 / DEVICE_MAX)
     except Exception:
         return None
 
+def _write_sysfs_raw(raw):
+    with open(sysfs_brightness_path(), "w") as f:
+        f.write(str(raw))
+
+def _write_brightnessctl_raw(raw):
+    subprocess.run(["brightnessctl", "set", str(raw)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                   check=True)
+
 def backlight_set(value):
     """Set brightness. Value in 0..10000 normalized units."""
+    global USE_SYSFS_WRITE
     value = max(MIN_BRIGHTNESS, min(int(value), MAX_BRIGHTNESS))
     raw = round(value * DEVICE_MAX / 10000)
+    if USE_SYSFS_WRITE:
+        try:
+            _write_sysfs_raw(raw)
+            return
+        except OSError:
+            # fall back permanently if sysfs writes stop working
+            USE_SYSFS_WRITE = False
+            print("auto-brightness: sysfs write failed, falling back to brightnessctl",
+                  flush=True)
     try:
-        subprocess.run(["brightnessctl", "set", str(raw)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       check=True)
+        _write_brightnessctl_raw(raw)
     except Exception:
         pass
 
+def probe_write_path():
+    """Return True if direct sysfs writes work (write current value back)."""
+    try:
+        with open(sysfs_brightness_path()) as f:
+            cur = f.read().strip()
+        _write_sysfs_raw(cur)
+        return True
+    except OSError:
+        return False
+
 # ---------------------------------------------------------------------------
-# Lux → brightness mapping
+# Lux -> brightness mapping
 # ---------------------------------------------------------------------------
 
 def lux_to_brightness(lux):
-    """Map a lux value to brightness units (0–10000) via LUX_CURVE."""
+    """Map a lux value to brightness units (0-10000) via LUX_CURVE."""
     if lux <= LUX_CURVE[0][0]:
         pct = LUX_CURVE[0][1]
     elif lux >= LUX_CURVE[-1][0]:
@@ -136,7 +167,6 @@ def lux_to_brightness(lux):
 # ---------------------------------------------------------------------------
 
 def lux_changed_enough(current_lux, override_lux):
-    """Check if ambient light has changed enough to resume auto-brightness."""
     delta = abs(current_lux - override_lux)
     if delta < LUX_CHANGE_MIN:
         return False
@@ -149,7 +179,9 @@ def lux_changed_enough(current_lux, override_lux):
 # ---------------------------------------------------------------------------
 
 def find_sensor():
-    """Auto-detect the IIO ALS sensor path (device number varies across boots)."""
+    env = os.environ.get("ALS_SENSOR")
+    if env:
+        return env, os.path.basename(env)
     import glob
     for dev in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
         name_file = os.path.join(dev, "name")
@@ -165,7 +197,9 @@ def find_sensor():
     return None, None
 
 def find_backlight():
-    """Pick the first backlight device, preferring apple-panel-bl."""
+    env = os.environ.get("ALS_BACKLIGHT")
+    if env:
+        return env
     import glob
     devs = sorted(glob.glob("/sys/class/backlight/*"))
     for d in devs:
@@ -178,15 +212,20 @@ def find_backlight():
 # ---------------------------------------------------------------------------
 
 def main():
-    global SENSOR_FILE, BACKLIGHT_DIR, DEVICE_MAX
+    global SENSOR_FILE, BACKLIGHT_DIR, DEVICE_MAX, USE_SYSFS_WRITE, DEBUG
+
+    ap = argparse.ArgumentParser(description="ALS auto-brightness daemon")
+    ap.add_argument("--debug", action="store_true",
+                    help="log lux/target/current on every tick")
+    args = ap.parse_args()
+    DEBUG = args.debug
 
     sensor_path, sensor_name = find_sensor()
     if sensor_path is None:
         print("auto-brightness: no IIO illuminance sensor found", flush=True)
         sys.exit(1)
     SENSOR_FILE = sensor_path
-    print(f"auto-brightness: found sensor '{sensor_name}' at {sensor_path}",
-          flush=True)
+    print(f"auto-brightness: sensor '{sensor_name}' at {sensor_path}", flush=True)
 
     BACKLIGHT_DIR = find_backlight()
     if BACKLIGHT_DIR is None:
@@ -198,79 +237,103 @@ def main():
     except Exception as e:
         print(f"auto-brightness: cannot read max_brightness: {e}", flush=True)
         sys.exit(1)
+
+    USE_SYSFS_WRITE = probe_write_path()
     print(f"auto-brightness: backlight {os.path.basename(BACKLIGHT_DIR)} "
-          f"(max={DEVICE_MAX})", flush=True)
+          f"(max={DEVICE_MAX}, write={'sysfs' if USE_SYSFS_WRITE else 'brightnessctl'})",
+          flush=True)
 
     current = backlight_get()
     if current is None:
-        print("auto-brightness: cannot read backlight brightness, exiting",
-              flush=True)
+        print("auto-brightness: cannot read backlight brightness, exiting", flush=True)
         sys.exit(1)
 
-    print(f"auto-brightness: sysfs/brightnessctl backend, "
-          f"step={SMOOTH_STEP}, poll={POLL_INTERVAL}s, "
+    print(f"auto-brightness: poll={POLL_INTERVAL}s gain={STEP_GAIN} "
+          f"ema={EMA_ALPHA} max_step={MAX_STEP} deadband={DEADBAND} "
           f"initial={current}/10000", flush=True)
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
-    last_set = current          # what WE last set
+    last_set = current
     manual_override = False
     override_lux = 0
-    idle_cycles = 0             # how many cycles we've been at target
+    idle_cycles = 0
+    lux_s = None               # EWMA-smoothed lux
+    zero_streak = 0
+    tick = 0
 
     while True:
         time.sleep(POLL_INTERVAL)
+        tick += 1
 
-        lux = read_lux()
-        if lux is None:
-            continue
+        raw = read_lux_raw()
+        if raw is None:
+            continue  # transient read error; hold state
 
-        target = lux_to_brightness(lux)
+        if raw == 0:
+            zero_streak += 1
+            if zero_streak == ZERO_LUX_LIMIT:
+                print("auto-brightness: sustained zero-lux readings; holding "
+                      "brightness (sensor dark or stuck)", flush=True)
+            elif zero_streak > ZERO_LUX_LIMIT and zero_streak % ZERO_LOG_EVERY == 0:
+                print("auto-brightness: still reading 0 lux; brightness held",
+                      flush=True)
+            continue  # never treat 0 as a dim-room signal
+        zero_streak = 0
 
-        # Only check for manual override when idle (at target for a while).
-        # During active ramping we trust our own internal position.
+        lux_s = float(raw) if lux_s is None else EMA_ALPHA * raw + (1 - EMA_ALPHA) * lux_s
+
+        target = lux_to_brightness(lux_s)
+
+        # Manual override detection (only when parked at target)
         if idle_cycles >= 4:
             actual = backlight_get()
-            if actual is not None and abs(actual - last_set) > SMOOTH_STEP * 3:
+            if actual is not None and abs(actual - last_set) > 150:
                 if not manual_override:
                     print(f"auto-brightness: manual override "
                           f"(ours={last_set}, user={actual})", flush=True)
                 manual_override = True
-                override_lux = lux
+                override_lux = raw
                 current = actual
                 last_set = actual
                 idle_cycles = 0
                 continue
 
-        # In manual override: wait for significant lux change
         if manual_override:
-            if lux_changed_enough(lux, override_lux):
+            if lux_changed_enough(raw, override_lux):
                 actual = backlight_get()
                 if actual is not None:
                     current = actual
                     last_set = actual
                 manual_override = False
                 print(f"auto-brightness: resuming at {current}/10000 "
-                      f"(lux {override_lux}->{lux})", flush=True)
-            else:
+                      f"(lux {override_lux}->{raw})", flush=True)
+            # else hold position; skip control this tick
+            elif DEBUG:
+                print(f"tick lux={raw} smoothed={lux_s:.1f} target={target} "
+                      f"cur={current} (manual override)", flush=True)
+            if manual_override:
                 continue
 
-        # Already at target: count idle cycles
-        if current == target:
+        err = target - current
+        if abs(err) <= DEADBAND:
+            if DEBUG:
+                print(f"tick lux={raw} smoothed={lux_s:.1f} target={target} "
+                      f"cur={current} (in deadband)", flush=True)
             idle_cycles = min(idle_cycles + 1, 100)
             continue
 
-        # Actively ramping: reset idle counter
         idle_cycles = 0
-
-        if current < target:
-            current = min(current + SMOOTH_STEP, target)
-        else:
-            current = max(current - SMOOTH_STEP, target)
-
-        backlight_set(current)
-        last_set = current
+        step = max(-MAX_STEP, min(MAX_STEP, round(err * STEP_GAIN)))
+        new_value = max(MIN_BRIGHTNESS, min(MAX_BRIGHTNESS, current + step))
+        if new_value != current:
+            backlight_set(new_value)
+            current = new_value
+            last_set = current
+            if DEBUG:
+                print(f"tick lux={raw} smoothed={lux_s:.1f} target={target} "
+                      f"cur={current} step={step}", flush=True)
 
 
 if __name__ == "__main__":

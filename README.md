@@ -2,7 +2,11 @@
 
 Automatic display brightness based on the ambient light sensor (ALS) for Apple Silicon laptops running [Asahi Linux](https://asahilinux.org/).
 
-> **Fork note:** this fork ports the daemon away from KDE's ScreenBrightness D-Bus API to plain sysfs/`brightnessctl`, so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies. Upstream targets KDE Plasma 6+; this fork keeps the same behavior otherwise.
+> **Fork note:** this fork makes two changes against upstream:
+> 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
+> 2. **Control loop:** fixed 50-units-per-250ms ramp → first-order proportional controller (EWMA-smoothed lux, proportional step, clamped, with deadband), so it tracks ambient changes in ~1–2 s with no overshoot. Exact-zero lux samples are treated as sensor errors and never drive the backlight down.
+>
+> Upstream targets KDE Plasma 6+ on the fixed-step ramp.
 
 Works with the **VD6286** ALS sensor found in M2 MacBook Air (13" and 15") and other Apple Silicon laptops, driven by the `aop_als` kernel module from the [Asahi fairydust](https://github.com/AsahiLinux/linux/tree/fairydust) kernel.
 
@@ -14,10 +18,11 @@ VD6286 sensor → aop_als kernel module → IIO sysfs
     → brightnessctl → /sys/class/backlight/<device>/brightness
 ```
 
-The daemon reads lux directly from the IIO sensor sysfs node and writes brightness directly to the backlight sysfs device via `brightnessctl`.
+The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, maps it to a target brightness through a piecewise-linear curve, and drives the backlight with a proportional step each 100 ms tick. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl`.
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
-- **Imperceptible transitions** — 0.5% brightness steps every 0.25s
+- **Fast, smooth transitions** — proportional control (≈2s settle on full-scale changes), no visible stepping, no overshoot
+- **Sensor-glitch tolerant** — zero-lux reads (e.g. stuck VD6286) are ignored instead of dimming the screen
 - **Manual override** — respects user slider changes until ambient light shifts by ≥75% (or ≥5 lux absolute in low light)
 - **No desktop dependencies** — works on Hyprland and other non-KDE sessions
 - **Minimum brightness floor** — prevents black screen
@@ -114,8 +119,13 @@ Values are linearly interpolated between points.
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `POLL_INTERVAL` | 0.25s | How often to read the sensor |
-| `SMOOTH_STEP` | 50 | Brightness units per cycle (0.5% of 10000) |
+| `POLL_INTERVAL` | 0.1s (`AB_POLL`) | How often to read the sensor |
+| `STEP_GAIN` | 0.35 (`AB_GAIN`) | Proportional gain per tick (fraction of error) |
+| `EMA_ALPHA` | 0.35 (`AB_EMA`) | EWMA weight for new lux samples |
+| `MAX_STEP` | 800 | Max change per tick (8% of range) |
+| `DEADBAND` | 10 | No write when within this of target |
+
+Also configurable via environment: `AB_POLL`, `AB_GAIN`, `AB_EMA`. For development, sensors/backlights can be faked with `ALS_SENSOR=/path/to/file` and `ALS_BACKLIGHT=/path/to/dir`, and `--debug` prints per-tick state.
 | `LUX_CHANGE_PCT` | 75% | Lux change to resume after manual override |
 | `LUX_CHANGE_MIN` | 5 | Minimum absolute lux change (low-light) |
 | `MIN_BRIGHTNESS` | 200 | Floor brightness (units out of 10000) |
