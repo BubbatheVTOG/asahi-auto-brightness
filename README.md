@@ -4,7 +4,7 @@ Automatic display brightness based on the ambient light sensor (ALS) for Apple S
 
 > **Fork note:** this fork makes three changes against upstream:
 > 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
-> 2. **Control loop:** EWMA-smoothed lux feeds a two-mode ramp. Large errors get a faster bulk step. Small errors ease toward the target. **0 lux is a valid dark reading** and manual brightness changes teach the daemon a light-specific preference instead of pausing auto-brightness.
+> 2. **Control loop:** a smooth brightness curve learns from manual adjustments. The daemon waits for abrupt light changes to settle, then fades toward the new target. **0 lux is a valid dark reading.**
 > 3. **Refactor & tests:** tuning constants live in an immutable `Config` dataclass and all control math is pure, with deterministic tests in `tests/`.
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
@@ -19,12 +19,12 @@ VD6286 sensor → aop_als kernel module → IIO sysfs
     → /sys/class/backlight/<device>/brightness (brightnessctl fallback)
 ```
 
-The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, and maps it to a brightness target through a piecewise-linear curve. Every 100 ms by default, it takes a bulk step of up to 2000 units if the error is greater than 1500, or a smaller proportional step otherwise. Neither step crosses the current target. A fixed floor-to-maximum target takes five ticks (~0.5 s) with the defaults; a real light change also passes through the lux filter, so the visible response can take longer. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl -d <device>`.
+The daemon reads lux from IIO sysfs every 100 ms by default. After an abrupt change, it waits for the light reading to settle before choosing a new brightness target rather than chasing intermediate readings. It then fades toward that target at a pace tuned for perceived brightness, moving one raw backlight step at a time near the minimum. Adjacent integer levels can still look different in the dark; the daemon cannot command values between them. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl -d <device>`.
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
-- **Two-mode ramp** — fast bulk moves and proportional easing near the target
-- **Learns your preferences** — remembers distinct screen brightness settings for similar ambient light levels
-- **0 lux is a valid dark reading** — the curve maps it to the floor; no special-cased zero-lux rejection
+- **Smooth target curve** — brightness targets change continuously with ambient light and never decrease as lux rises
+- **Learns your preferences** — remembers manual brightness settings at different ambient light levels
+- **0 lux is a valid dark reading** — the default curve maps it to the floor; you can teach the daemon a different setting for darkness
 - **No desktop dependencies** — works on Hyprland and other non-KDE sessions
 - **Minimum brightness floor** — prevents black screen
 - **Auto-detects sensor** — IIO device number varies across reboots; found automatically
@@ -33,27 +33,22 @@ Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultu
 
 A confirmed brightness-key or slider adjustment teaches the daemon a screen brightness for the ambient light it first observed during the adjustment, not the light after the confirmation delay.
 
-- Nearby readings reuse the same setting (±20%, at least 1 lux for an isolated setting). The bands narrow when needed to leave room to blend between distinct preferences.
-- Separate bands keep separate settings. The daemon blends between bands and uses the default curve's values at unlearned endpoints. Readings at and above the curve's brightest point share one range.
-- The daemon saves preferences to `$XDG_STATE_HOME/asahi-auto-brightness/preferences.json` (default: `~/.local/state/asahi-auto-brightness/preferences.json`). On restart it starts from the current brightness and ramps toward the learned target. With no saved preferences, it anchors the fallback curve to the current brightness at startup.
+- Manual adjustments at similar light levels update the same learned point. Readings are considered similar within 20% of the learned lux value, with a minimum tolerance of 1 lux.
+- Distinct points shape a continuous target curve using monotonic cubic interpolation on a `log(1 + lux)` scale. Two settings can establish a useful dark-to-bright curve; add another only where the result is consistently off. If learned settings conflict (for example, a brighter screen setting at a lower lux reading), the daemon resolves the conflict in the effective curve so the target never decreases as lux rises. This does not overwrite the original learned records.
+- With no learned points, the daemon uses the default curve. On restart it starts from the current backlight level and fades toward the target for the current light.
 
-The daemon checks the **raw** backlight against its last accepted setting, during ramps and while idle:
+The daemon checks the **raw** backlight during fades as well as while idle. It requires a large enough, sustained change to distinguish manual input from readback noise. It holds its own writes while a possible manual adjustment is being confirmed. When it accepts the adjustment, it logs `manual brightness change detected` with the old and new raw values and the light level used to learn the preference.
 
-- A change of at least 4 raw steps must persist for 3 consecutive ticks with valid readings. Smaller nudges do not set a preference. On `apple-panel-bl` with a maximum of 509, 4 raw steps are about 0.8% of the range.
-- After a successful write that changes the raw value, the daemon waits 30 ticks (~3 s at the default poll rate) before counting mismatches. Redundant writes do not restart this grace period, and there is no grace period before the first write.
-- A mismatch of 4 or more steps holds ramp writes while the daemon waits or confirms the change. This avoids overwriting a possible manual adjustment. The ramp continues normally when there is no qualifying mismatch.
+### Reset learned preferences
 
-When the daemon accepts manual input, it logs `manual brightness change detected` with the old and new raw values and the ambient light used to learn the preference.
+Preferences are saved to `$XDG_STATE_HOME/asahi-auto-brightness/preferences.json`, or `~/.local/state/asahi-auto-brightness/preferences.json` if `XDG_STATE_HOME` is unset or empty. To return to the default curve, stop the user service first so it cannot write the file again. Use the state directory configured for the service if it differs from your shell's. Copy the file elsewhere first if you want a backup.
 
-### Manual detection tuning
+```bash
+systemctl --user stop auto-brightness.service &&
+  rm -f -- "${XDG_STATE_HOME:-$HOME/.local/state}/asahi-auto-brightness/preferences.json"
+```
 
-| `Config` field | Default | Description |
-|----------------|---------|-------------|
-| `manual_raw_delta` | 4 | Raw steps the live backlight must differ from the daemon's last successful write to count as a divergence. ≥4 avoids quantization noise and a couple of steps of readback jitter. |
-| `manual_divergence_ticks` | 3 | Consecutive diverging ticks required before a divergence is accepted as manual. Raises the bar against transient drift; a held manual change still qualifies promptly. |
-| `manual_settle_grace` | 30 | Ticks after a successful changed-raw write during which divergence is presumed hardware settling, not user input (~3 s at the default 10 Hz poll). Only re-armed by a write that changes the raw. |
-
-Earlier versions paused auto-brightness after a manual change until ambient light shifted by at least 75%, with a 5-lux minimum. That pause/resume rule no longer applies: ambient changes follow the learned profile without a 75% reset.
+Once the file is removed, start the service again with `systemctl --user start auto-brightness.service` when you are ready. If you launched the daemon manually instead, stop that process before removing its state file.
 
 ## Zero lux
 
@@ -151,7 +146,7 @@ No KDE components or D-Bus APIs are required.
 
 ## Customizing the Brightness Curve
 
-Edit the `LUX_CURVE` table in `auto-brightness`. Values are percentages of the normalized brightness range (0–10000):
+Edit the `LUX_CURVE` table in `auto-brightness`. Each point pairs a lux reading with a brightness percentage (0–100):
 
 ```python
 LUX_CURVE = (
@@ -168,47 +163,43 @@ LUX_CURVE = (
 )
 ```
 
-Values are linearly interpolated between points.
+Keep lux points strictly increasing and brightness percentages nondecreasing. The default curve uses linear interpolation in lux. Learned preferences instead use monotone cubic interpolation on the `log(1 + lux)` axis. The fade controls how quickly the backlight reaches a target; it does not change the curve.
 
 ## Development
 
-Deterministic tests for the pure control core (no framework, no hardware):
+Run the deterministic regression tests from the repository root (no framework or hardware required; also compatible with pytest):
 
 ```bash
 python3 tests/test_auto_brightness.py
 ```
 
-(also pytest-compatible, if installed). End-to-end behavior can be exercised against a fake sensor and backlight without touching the real one:
+### Fake-sysfs smoke test
+
+Run the checkout in the foreground as your normal user, not through the installed service. Use writable temporary files for **both** sysfs overrides and a separate `XDG_STATE_HOME` so the test cannot overwrite your preferences. The fake device directory must have a unique basename that matches no real backlight or LED: if a sysfs write fails, `brightnessctl` uses that basename to select a device.
 
 ```bash
-mkdir -p /tmp/abtest/bl
-echo 460 > /tmp/abtest/als
-echo 300 > /tmp/abtest/bl/brightness
-echo 509 > /tmp/abtest/bl/max_brightness
-XDG_STATE_HOME=/tmp/abtest/state ALS_SENSOR=/tmp/abtest/als ALS_BACKLIGHT=/tmp/abtest/bl ./auto-brightness --debug
+fixture=$(mktemp -d) &&
+  device="ab-fake-${fixture##*/}" &&
+  test ! -e "/sys/class/backlight/$device" &&
+  test ! -e "/sys/class/leds/$device" &&
+  mkdir "$fixture/$device" &&
+  echo 0 > "$fixture/als" &&
+  echo 10 > "$fixture/$device/brightness" &&
+  echo 509 > "$fixture/$device/max_brightness" &&
+  echo "Fake sensor: $fixture/als; fake backlight: $fixture/$device/brightness" &&
+  XDG_STATE_HOME="$fixture/state" ALS_SENSOR="$fixture/als" \
+    ALS_BACKLIGHT="$fixture/$device" ./auto-brightness --debug
 ```
 
-Then rewrite `/tmp/abtest/als` or `/tmp/abtest/bl/brightness` (simulating user input) and watch the daemon respond.
+In another terminal, write higher lux values to the printed sensor file, hold the last value, then return to 0. Watch the debug output and the fake brightness file: the daemon should settle before retargeting, fade in both directions without overshooting, and move in single raw steps near the floor. Once the fade finishes and the manual-detection grace period passes, write a noticeably different value to the fake brightness file. Confirm the log records a manual adjustment and that the preference appears only under the fixture's `state/` directory. Stop the test with Ctrl+C, then rerun with the same fixture and overrides to check that the preference is restored. Stop the test before deleting the fixture.
+
+### Real-hardware flashlight check
+
+On an Asahi laptop running the version under test, start in steady, dim light and follow the service log with `journalctl --user -u auto-brightness.service -f`. Shine a flashlight at the ALS, hold it steady, then remove it. Check that the panel fades to a brighter level after the reading settles, then back down, without visibly chasing intermediate readings or jumping in the last few steps near the floor. Repeat in steady light with a manual brightness adjustment and revisit that light level to check that the daemon learned it. A fake-sysfs pass does not verify how the fade looks on a real panel.
 
 ## Tuning Parameters
 
-All tuning lives in the frozen `Config` dataclass. The environment variables below override the corresponding defaults.
-
-| `Config` field | Default | Override | Description |
-|----------------|---------|----------|-------------|
-| `poll` | 0.1s | `AB_POLL` | How often to read the sensor |
-| `gain` | 0.35 | `AB_GAIN` | Near-mode proportional gain per tick (fraction of error) |
-| `ema` | 0.35 | `AB_EMA` | EWMA weight for new lux samples |
-| `max_step` | 800 | — | Near-mode step cap (8% of range) |
-| `bulk_threshold` | 1500 | `AB_BULK_THRESHOLD` | Use bulk mode above this error (15% of range) |
-| `bulk_step` | 2000 | `AB_BULK_STEP` | Bulk-mode step cap (20% of range); `0` disables bulk mode |
-| `deadband` | 10 | — | No write when within this of the target |
-| `floor` | 200 | — | Floor brightness (units out of 10000) |
-| `manual_raw_delta` | 4 | — | Raw steps the live backlight must differ from the daemon's last write to count as a divergence (≥4 avoids quantization noise and readback jitter) |
-| `manual_divergence_ticks` | 3 | — | Consecutive diverging ticks required before a divergence is accepted as manual |
-| `manual_settle_grace` | 30 | — | Ticks after a successful changed-raw write during which divergence is presumed settling, not user input (~3 s at 10 Hz) |
-
-All target values are clamped to `[floor, NORM_MAX]`.
+The frozen `Config` dataclass holds the defaults for polling, sensor settling, fading, and manual-change detection. `AB_POLL` overrides the poll interval in seconds (default `0.1`). The daemon clamps targets to `[floor, NORM_MAX]`, normally 2% to 100% of the normalized range.
 
 ## Tested Hardware
 
@@ -217,13 +208,13 @@ All target values are clamped to `[floor, NORM_MAX]`.
 
 ## Troubleshooting
 
-**Brightness stays at the floor and the room is dark**: the ALS is reading 0 lux. This is a valid dark reading — the curve maps 0 lux to the floor (2%). If the room is genuinely dark, this is correct. If the room is lit, the sensor is stuck at zero, usually a missing or wrong calibration file. Re-extract the calibration via the [official Asahi installer](#path-a-official-asahi-installer-recommended) (rebuild the vendor firmware package) or the [manual `ioreg` path](#path-b-manual-ioreg-extract-als-calpy-alternative), then reboot (see [Extracting Calibration Data](#extracting-calibration-data)). Verify the file is present at `/lib/firmware/vendor/apple/aop-als-cal.bin` (installer) or `/lib/firmware/apple/aop-als-cal.bin` (manual) and that you regenerated the initramfs with `sudo dracut --force --kver $(uname -r)` for the manual path.
+**Brightness stays at the floor**: Check the ALS reading. At 0 lux, the default curve targets the floor (2%); this is expected in a dark room. If the sensor stays at 0 lux in a lit room, the calibration file may be missing or incorrect. Re-extract the calibration via the [official Asahi installer](#path-a-official-asahi-installer-recommended) (rebuild the vendor firmware package) or the [manual `ioreg` path](#path-b-manual-ioreg-extract-als-calpy-alternative), then reboot (see [Extracting Calibration Data](#extracting-calibration-data)). Verify the file is present at `/lib/firmware/vendor/apple/aop-als-cal.bin` (installer) or `/lib/firmware/apple/aop-als-cal.bin` (manual) and that you regenerated the initramfs with `sudo dracut --force --kver $(uname -r)` for the manual path.
 
 **Daemon crash-loops after reboot**: The IIO device number may change. The daemon auto-detects it, but if the `aop_als` module loads late, the daemon will retry every 5 seconds (`Restart=always`).
 
 **Brightness doesn't change**: Check `systemctl --user status auto-brightness` and `journalctl --user -u auto-brightness` for errors.
 
-**Restarting the daemon changed my brightness**: When there are saved preferences, the daemon ramps toward the saved profile for the current light.
+**Restarting the daemon changed my brightness**: It starts from the current backlight level and fades toward the target for the current light, using the default curve if no preferences are saved.
 
 ## License
 
