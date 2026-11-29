@@ -10,11 +10,16 @@ piecewise-linear curve, and drives the backlight through:
     one write() per update), or
   - brightnessctl as a fallback if the sysfs node is not writable.
 
-Control loop (first-order, proportional):
+Control loop (two-mode, first-order proportional):
   - lux is smoothed with an EWMA (ema) to reject sensor noise
-  - each tick, brightness steps toward the target by gain * error, clamped to
-    max_step per tick, with a deadband of no-op near the target
-  - settle time for a large change is ~1-2s; no overshoot by construction
+  - each tick, brightness steps toward the target:
+    * near mode (|error| <= bulk_threshold): a rounded proportional step
+      gain*error clamped to max_step and the remaining error
+    * bulk mode (|error| > bulk_threshold): a signed min(bulk_step, |error|)
+      step; neither mode can cross a fixed target
+  - deadband of no-op near the target
+  - with the default settings, a fixed floor-to-max target takes 5 ticks
+    (~0.5s); a change in sensor lux also has to pass through the EWMA
   - 0 lux is a valid dark reading: the curve maps it to the floor brightness;
     a stuck-at-zero sensor simply holds the screen at the floor in the dark
 
@@ -36,16 +41,9 @@ Manual adjustments set a preference, they do not pause auto-brightness:
       10Hz): divergence during grace is presumed hardware settling, not user
       input, and is not counted. An initial grace before the first write is
       not applied.
-    * writes that produce the same raw output as the last write are skipped
-      (no redundant IO), do not re-arm grace, and preserve normalized
-      controller progress; grace only re-arms on a successful changed raw.
-    * during grace, or while a divergence is pending qualification, a ramp
-      write is deferred when the live raw has diverged from our last write AND
-      the write would clobber it (raw mismatch), so a real manual input is not
-      erased before detection can qualify it. If the live raw matches our
-      last write there is no manual input to protect, so the ramp proceeds
-      normally even during grace. The controller's normalized current is held
-      during deferral.
+    * redundant writes are skipped without resetting grace.
+    * a qualifying raw mismatch pauses ramp writes during grace or
+      confirmation, so the daemon does not erase a possible manual input.
     * manual is only accepted on a usable sensor read; a divergence observed
       while the sensor read failed is not counted and never consumes the raw
       baseline.
@@ -64,6 +62,8 @@ Environment overrides (mainly for testing):
   AB_POLL          - poll interval in seconds (default 0.1)
   AB_GAIN          - proportional gain per tick (default 0.35)
   AB_EMA           - EWMA alpha for lux smoothing (default 0.35)
+  AB_BULK_STEP     - max change per tick in bulk mode (default 2000)
+  AB_BULK_THRESHOLD - |error| above which bulk mode is used (default 1500)
 """
 
 import argparse
@@ -98,9 +98,13 @@ class Config:
     poll: float = 0.1          # seconds between sensor reads
     gain: float = 0.35         # proportional gain per tick (fraction of error)
     ema: float = 0.35          # EWMA weight of a new lux sample
-    max_step: int = 800        # max change per tick (8% of NORM_MAX)
+    max_step: int = 800        # max change per tick in near mode (8% of NORM_MAX)
     deadband: int = 10         # no write when within this of the target
     floor: int = 200           # minimum brightness (units of NORM_MAX)
+    bulk_step: int = 2000      # max change per tick in bulk mode (large swings)
+    bulk_threshold: int = 1500 # |error| above this uses bulk mode (signed
+                               # min(bulk_step, |error|)); at or below uses the
+                               # near-mode proportional step
     manual_raw_delta: int = 4  # raw steps the live backlight must differ from
                                # our last successful write to count as user
                                # input (>=4 avoids quantization noise and a
@@ -115,12 +119,32 @@ class Config:
                                        # (~3s at the default 10Hz poll)
     debug: bool = False
 
+    @staticmethod
+    def _env_int(name, default):
+        """Read a non-negative integer override; warn on an invalid value."""
+        raw = os.environ.get(name)
+        if raw is None:
+            return default
+        try:
+            value = int(raw)
+        except ValueError:
+            log(f"{name}={raw!r} not an integer; using default {default}")
+            return default
+        if value < 0:
+            log(f"{name}={value} negative; using default {default}")
+            return default
+        return value
+
     @classmethod
     def from_env(cls, debug=False):
+        bulk_step = cls._env_int("AB_BULK_STEP", cls.bulk_step)
+        bulk_threshold = cls._env_int("AB_BULK_THRESHOLD", cls.bulk_threshold)
         return cls(
             poll=float(os.environ.get("AB_POLL", "0.1")),
             gain=float(os.environ.get("AB_GAIN", "0.35")),
             ema=float(os.environ.get("AB_EMA", "0.35")),
+            bulk_step=bulk_step,
+            bulk_threshold=bulk_threshold,
             debug=debug,
         )
 
@@ -137,14 +161,12 @@ class ControlState:
     we successfully wrote, or the user's value we accepted). `pref_offset` is
     the additive preference the user has expressed over the curve (clamped
     only to ±NORM_MAX; the output safety clamp keeps writes in range).
-    `last_raw` is the raw backlight value of our last successful write, used
-    by the shell to detect user adjustments against raw quantization.
+    `last_raw` is the last accepted raw backlight value (from startup, a
+    successful write, or a confirmed manual adjustment).
     `lux_s` is the EWMA-smoothed lux, or None before the first valid sample.
-    `divergence_count` is the number of consecutive ticks the live raw has
-    diverged from `last_raw` by >= manual_raw_delta (reset to 0 on any
-    non-diverging tick, and held at 0 during the post-write settle grace).
-    `ticks_since_write` counts ticks since the last successful changed-raw
-    write; while below manual_settle_grace the detector is in settle grace.
+    `divergence_count` counts consecutive qualifying samples outside grace.
+    `ticks_since_write` counts ticks since the last successful write, or is
+    None if the controller has not yet changed the raw backlight.
     """
     current: int
     pref_offset: int
@@ -152,7 +174,7 @@ class ControlState:
     lux_s: Optional[float]
     last_raw: Optional[int]
     divergence_count: int = 0
-    ticks_since_write: int = 0
+    ticks_since_write: Optional[int] = None
 
 
 def clamp(value, lo, hi):
@@ -176,12 +198,20 @@ def lux_to_brightness(lux, curve=LUX_CURVE):
     return int(round(pct / 100.0 * NORM_MAX))
 
 def step_toward(current, target, config):
-    """One control step: proportional, clamped, deadbanded. Returns new value."""
+    """One control step: two-mode proportional, clamped, deadbanded.
+
+    Use a larger step for bulk moves and a proportional step near the target.
+    Neither mode can cross the target: both are bounded by the remaining error.
+    """
     err = target - current
-    if abs(err) <= config.deadband:
+    distance = abs(err)
+    if distance <= config.deadband:
         return current
-    step = clamp(round(err * config.gain), -config.max_step, config.max_step)
-    return clamp(current + step, config.floor, NORM_MAX)
+    if config.bulk_step > 0 and distance > config.bulk_threshold:
+        step = min(config.bulk_step, distance)
+    else:
+        step = clamp(round(distance * config.gain), 0, min(config.max_step, distance))
+    return clamp(current + (step if err > 0 else -step), config.floor, NORM_MAX)
 
 def tick(state, raw_lux, actual, manual, config):
     """One pure control tick.
@@ -390,106 +420,56 @@ def log(message):
 def step_once(state, hardware, config):
     """Run one tick against the hardware. Returns (new_state, write_target).
 
-    Manual detection is quantization- and persistence-aware:
-
-    - The live raw backlight is compared against the raw of our last
-      successful write. A divergence of >= manual_raw_delta raw steps is
-      tracked across consecutive ticks; only after manual_divergence_ticks
-      consecutive qualifying ticks (and outside the post-write settle grace)
-      is it accepted as a manual input. A transient divergence that resets
-      before the third tick is dropped, never recorded as a preference.
-    - After a successful write that changes the raw output, a settle grace of
-      manual_settle_grace ticks suppresses manual detection (the hardware may
-      still be settling / dithering around the new raw). Grace is not re-armed
-      by writes that produce the same raw output (those are skipped entirely,
-      no IO, and preserve normalized controller progress); an initial grace
-      before the first write is not applied.
-    - During settle grace, or while a divergence is pending qualification, a
-      ramp write is deferred when the live raw has diverged from our last
-      write AND the write would clobber it (raw mismatch), so a real manual
-      input is not clobbered before detection qualifies it. If the live raw
-      matches our last write there is no manual input to protect, so the ramp
-      proceeds normally even during grace. The normalized current is held
-      during deferral.
-    - Manual is only accepted on a usable sensor read: a divergence observed
-      while the sensor read failed is not counted and never consumes the raw
-      baseline.
+    Confirm persistent raw changes outside the settle grace before recording
+    a new manual preference. While qualifying a mismatch, defer ramp writes
+    so they cannot erase the possible manual adjustment.
     """
-    raw = hardware.read_lux()
-    actual = hardware.get()
+    raw_lux = hardware.read_lux()
     live_raw = hardware.get_raw()
-
-    in_grace = state.ticks_since_write < config.manual_settle_grace
-    diverging = (state.anchored and live_raw is not None
-                 and state.last_raw is not None
-                 and abs(live_raw - state.last_raw) >= config.manual_raw_delta)
-
+    actual = None if live_raw is None else round(live_raw * NORM_MAX / hardware.max_raw)
     prev_current = state.current
     prev_last_raw = state.last_raw
+    age = state.ticks_since_write
+    in_grace = age is not None and age < config.manual_settle_grace
+    if age is not None:
+        state = replace(state, ticks_since_write=age + 1)
 
-    # Unusable sensor read: do not detect or consume a manual baseline.
-    # tick() holds state for a None lux sample; reset divergence (we cannot
-    # qualify manual on a bad read) and advance the grace counter.
-    if raw is None:
-        state, _ = tick(state, raw, actual, None, config)
-        return replace(state, divergence_count=0,
-                       ticks_since_write=state.ticks_since_write + 1), None
-
-    # Manual qualification only outside the settle grace. During grace,
-    # divergence is presumed hardware settling: not counted, never accepted.
-    if in_grace:
-        new_divergence = 0
-        manual_accepted = False
-    else:
-        new_divergence = state.divergence_count + 1 if diverging else 0
-        manual_accepted = new_divergence >= config.manual_divergence_ticks
-    manual = actual if manual_accepted else None
-
-    state, write_target = tick(state, raw, actual, manual, config)
-    state = replace(state, divergence_count=new_divergence)
-
-    if manual_accepted:
-        # A real manual input: accept the user's raw as the new baseline.
-        # Log the accepted transition and the new offset exactly once.
-        if live_raw is not None:
-            state = replace(state, last_raw=live_raw)
-            log(f"manual: raw {prev_last_raw} -> {live_raw}, "
-                f"pref_offset={state.pref_offset:+d}")
+    if raw_lux is None:
         return replace(state, divergence_count=0), None
 
+    if not state.anchored:
+        state, _ = tick(state, raw_lux, actual, None, config)
+        return replace(state, last_raw=live_raw if live_raw is not None else prev_last_raw), None
+
+    diverging = (live_raw is not None and prev_last_raw is not None
+                 and abs(live_raw - prev_last_raw) >= config.manual_raw_delta)
+    count = state.divergence_count + 1 if diverging and not in_grace else 0
+    if count >= config.manual_divergence_ticks:
+        state, _ = tick(state, raw_lux, actual, actual, config)
+        log(f"manual brightness change detected (raw ours={prev_last_raw} "
+            f"user={live_raw}), recording offset {state.pref_offset:+d}")
+        return replace(state, last_raw=live_raw, divergence_count=0), None
+
+    state, write_target = tick(state, raw_lux, actual, None, config)
+    state = replace(state, divergence_count=count)
     if write_target is None:
-        # Parked / deadband / anchor: nothing to write.
-        return replace(state, ticks_since_write=state.ticks_since_write + 1), None
+        return state, None
+
+    # Don't overwrite a possible manual input during grace or qualification.
+    # Keep smoothing lux, but park the ramp until the mismatch is resolved.
+    if diverging:
+        return replace(state, current=prev_current), None
 
     intended_raw = hardware.raw_for(write_target, config)
-
-    # Defer a ramp write when the live raw has diverged from our last write
-    # (a potentially real manual input) AND our write would clobber it (raw
-    # mismatch). This applies both during settle grace (where divergence is
-    # not yet counted toward acceptance) and after it (while a divergence is
-    # qualifying). Hold the normalized current so the ramp resumes from the
-    # true value once the input settles or qualifies; the EWMA still tracks
-    # ambient. If the live raw matches our last write there is no manual input
-    # to protect, so the ramp proceeds normally even during grace.
-    if diverging and live_raw is not None and live_raw != intended_raw:
-        return replace(state, current=prev_current,
-                       ticks_since_write=state.ticks_since_write + 1), None
-
-    # Skip redundant IO: the raw output is unchanged, so there is nothing to
-    # write. Preserve the normalized controller progress (current advances),
-    # do not re-arm grace.
-    if state.last_raw is not None and intended_raw == state.last_raw:
-        return replace(state, ticks_since_write=state.ticks_since_write + 1), None
+    if intended_raw == live_raw:
+        return replace(state, last_raw=live_raw), None
 
     written_raw = hardware.set(write_target, config)
     if written_raw is not None:
-        # Successful changed-raw write: (re)arm the settle grace.
         return replace(state, last_raw=written_raw, ticks_since_write=0), write_target
-    # Write failed: keep lux_s/pref_offset/anchored, do not advance current,
-    # do not update last_raw, do not reset grace.
-    state = replace(state, current=prev_current, last_raw=prev_last_raw)
+
     log("backlight write failed; holding brightness")
-    return replace(state, ticks_since_write=state.ticks_since_write + 1), None
+    return replace(state, current=prev_current), None
 
 def run(hardware, config):
     current = hardware.get()
@@ -501,14 +481,15 @@ def run(hardware, config):
     log(f"backlight {hardware.device_name} "
         f"(max={hardware.max_raw}, write={'sysfs' if hardware.sysfs_write else 'brightnessctl'})")
     log(f"poll={config.poll}s gain={config.gain} ema={config.ema} "
-        f"max_step={config.max_step} deadband={config.deadband} initial={current}/{NORM_MAX}")
+        f"max_step={config.max_step} bulk_step={config.bulk_step} "
+        f"bulk_threshold={config.bulk_threshold} deadband={config.deadband} "
+        f"initial={current}/{NORM_MAX}")
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
     state = ControlState(current=current, pref_offset=0, anchored=False,
-                         lux_s=None, last_raw=hardware.get_raw(),
-                         divergence_count=0, ticks_since_write=0)
+                         lux_s=None, last_raw=None)
 
     while True:
         time.sleep(config.poll)

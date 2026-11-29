@@ -4,7 +4,7 @@ Automatic display brightness based on the ambient light sensor (ALS) for Apple S
 
 > **Fork note:** this fork makes three changes against upstream:
 > 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
-> 2. **Control loop:** fixed 50-units-per-250ms ramp → first-order proportional controller (EWMA-smoothed lux, proportional step, clamped, with deadband), so it tracks ambient changes in ~1–2 s with no overshoot. **0 lux is a valid dark reading** and the curve maps it to the floor brightness; manual brightness changes set a relative preference instead of pausing auto-brightness.
+> 2. **Control loop:** EWMA-smoothed lux feeds a two-mode ramp. Large errors get a faster bulk step. Small errors ease toward the target. **0 lux is a valid dark reading** and manual brightness changes set a relative preference instead of pausing auto-brightness.
 > 3. **Refactor & tests:** tuning constants live in an immutable `Config` dataclass and all control math is pure, with deterministic tests in `tests/`.
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
@@ -19,10 +19,10 @@ VD6286 sensor → aop_als kernel module → IIO sysfs
     → /sys/class/backlight/<device>/brightness (brightnessctl fallback)
 ```
 
-The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, maps it to a target brightness through a piecewise-linear curve, and drives the backlight with a proportional step each 100 ms tick. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl -d <device>` (explicit device selection so the right backlight is addressed).
+The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an EWMA, and maps it to a brightness target through a piecewise-linear curve. Every 100 ms by default, it takes a bulk step of up to 2000 units if the error is greater than 1500, or a smaller proportional step otherwise. Neither step crosses the current target. A fixed floor-to-maximum target takes five ticks (~0.5 s) with the defaults; a real light change also passes through the lux filter, so the visible response can take longer. Writes go straight to the backlight sysfs node when permitted, otherwise via `brightnessctl -d <device>`.
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
-- **Fast, smooth transitions** — proportional control (≈2s settle on full-scale changes), no visible stepping, no overshoot
+- **Two-mode ramp** — fast bulk moves and proportional easing near the target
 - **Manual adjustments set a preference, not a pause** — turning the brightness up or down records an additive offset from the curve (bounded only to the output range, so any setting is respected); ambient changes keep tracking along the curve, preserving your relative preference
 - **0 lux is a valid dark reading** — the curve maps it to the floor; no special-cased zero-lux rejection
 - **No desktop dependencies** — works on Hyprland and other non-KDE sessions
@@ -38,15 +38,13 @@ Turning brightness up or down (brightness keys, a slider, or `brightnessctl`) do
 - The offset lives in **memory only** — it is not persisted to disk. Restarting the daemon resets it.
 - On **startup**, before the first valid lux sample, the daemon **anchors** the offset to your current backlight brightness (it reads the live brightness and the curve's target at the first lux sample and sets `pref_offset = current - curve_target`). This means restarting the daemon never immediately changes your last brightness: your screen stays where it was, and only subsequent ambient changes move it, continuing to track the curve relative to that anchored preference. Because the anchor is unbounded, a restart at an extreme brightness (e.g. at the floor) is preserved too — the floor/max output clamp only ever applies to the *written* value, never to the stored offset.
 
-User adjustments are detected every tick (during ramps and while parked) by comparing the **raw** live backlight against the raw value of the daemon's last successful write. Detection is quantization-, persistence-, and settling-aware:
+The daemon checks the **raw** backlight against its last accepted setting, during ramps and while idle:
 
-- **Quantization-aware:** the user is assumed to have adjusted brightness only when the raw reading differs by `>= manual_raw_delta` raw steps (default 4). Smaller drift — the rounding of the daemon's own write, or a couple of steps of readback jitter — is not flagged, so the daemon's own writes are never mistaken for manual input, and a small nudge is still absorbed by the auto loop rather than ignored. This makes the detection independent of `max_raw` (no fixed normalized-unit threshold): it scales correctly across devices.
-- **Persistence-aware:** the divergence must hold for `manual_divergence_ticks` consecutive ticks (default 3) before it is accepted as a manual input. A transient divergence that resets before the third tick is dropped — it is never recorded as a preference. This rejects brief readback excursions and one-off jitter without losing a genuine, held manual change.
-- **Settle grace:** after each successful write that *changes* the raw output, the detector enters a settle grace of `manual_settle_grace` ticks (default 30, ~3 s at the 10 Hz poll). During grace, divergence is presumed hardware settling (or dithering around the new raw), not user input, and is not counted toward acceptance. Grace is only re-armed by a write that actually changes the raw; a write whose raw output is unchanged is skipped entirely (no redundant IO) and does not re-arm grace, while still preserving the controller's normalized progress. An initial grace before the first write is not applied.
-- **No clobbering during detection:** during grace, or while a divergence is qualifying, a ramp write that would change the raw is deferred if the live raw has diverged from the last write — so a real manual input is not overwritten by the daemon's next ramp step before detection can qualify it. If the live raw matches the last write there is nothing to protect, so the ramp proceeds normally even during grace. The controller's normalized current is held during deferral and resumes from the true value once the input settles or qualifies.
-- **Usable reads only:** manual is only accepted on a usable sensor read. A divergence observed while the sensor read failed is not counted and never consumes the raw baseline; only actually accepted changes are logged.
+- A change of at least 4 raw steps must persist for 3 consecutive ticks with valid readings. Smaller nudges do not set a preference. On `apple-panel-bl` with a maximum of 509, 4 raw steps are about 0.8% of the range.
+- After a successful write that changes the raw value, the daemon waits 30 ticks (~3 s at the default poll rate) before counting mismatches. Redundant writes do not restart this grace period, and there is no grace period before the first write.
+- A mismatch of 4 or more steps holds ramp writes while the daemon waits or confirms the change. This avoids overwriting a possible manual adjustment. The ramp continues normally when there is no qualifying mismatch.
 
-When a manual input is accepted, the daemon logs the transition once (`manual: raw <from> -> <to>, pref_offset=+N`) and adopts the user's raw as the new baseline.
+When the daemon accepts manual input, it logs `manual brightness change detected` with the old and new raw values and the new offset.
 
 ### Manual detection tuning
 
@@ -56,7 +54,7 @@ When a manual input is accepted, the daemon logs the transition once (`manual: r
 | `manual_divergence_ticks` | 3 | Consecutive diverging ticks required before a divergence is accepted as manual. Raises the bar against transient drift; a held manual change still qualifies promptly. |
 | `manual_settle_grace` | 30 | Ticks after a successful changed-raw write during which divergence is presumed hardware settling, not user input (~3 s at the default 10 Hz poll). Only re-armed by a write that changes the raw. |
 
-The default `manual_raw_delta` was raised from an earlier value of 2, and the single-shot "any qualifying change is accepted immediately" detection was replaced with the persistence + grace scheme above. Earlier versions also used a 5-lux / 75%-of-target heuristic to pause auto-brightness on manual input; that is no longer used — manual changes now set a relative preference (never a pause), and there is no 75% reset.
+Earlier versions paused auto-brightness after a manual change until ambient light shifted by at least 75%, with a 5-lux minimum. That pause/resume rule no longer applies: ambient changes track the curve plus the preference offset without a 75% reset.
 
 ## Zero lux
 
@@ -195,14 +193,16 @@ Then rewrite `/tmp/abtest/als` or `/tmp/abtest/bl/brightness` (simulating user i
 
 ## Tuning Parameters
 
-All tuning lives in the frozen `Config` dataclass. The first three are overridable via environment.
+All tuning lives in the frozen `Config` dataclass. The environment variables below override the corresponding defaults.
 
 | `Config` field | Default | Override | Description |
 |----------------|---------|----------|-------------|
 | `poll` | 0.1s | `AB_POLL` | How often to read the sensor |
-| `gain` | 0.35 | `AB_GAIN` | Proportional gain per tick (fraction of error) |
+| `gain` | 0.35 | `AB_GAIN` | Near-mode proportional gain per tick (fraction of error) |
 | `ema` | 0.35 | `AB_EMA` | EWMA weight for new lux samples |
-| `max_step` | 800 | — | Max change per tick (8% of range) |
+| `max_step` | 800 | — | Near-mode step cap (8% of range) |
+| `bulk_threshold` | 1500 | `AB_BULK_THRESHOLD` | Use bulk mode above this error (15% of range) |
+| `bulk_step` | 2000 | `AB_BULK_STEP` | Bulk-mode step cap (20% of range); `0` disables bulk mode |
 | `deadband` | 10 | — | No write when within this of the target |
 | `floor` | 200 | — | Floor brightness (units out of 10000) |
 | `manual_raw_delta` | 4 | — | Raw steps the live backlight must differ from the daemon's last write to count as a divergence (≥4 avoids quantization noise and readback jitter) |

@@ -82,8 +82,15 @@ def test_step_toward_in_deadband_does_not_move():
     assert ab.step_toward(5000, 5005, CFG) == 5000
 
 def test_step_toward_clamps_large_errors():
-    assert ab.step_toward(0, NORM, CFG) == CFG.max_step
-    assert ab.step_toward(NORM, 0, CFG) == NORM - CFG.max_step
+    # Near mode (|error| <= bulk_threshold): rounded proportional step. At
+    # the default gain (0.35) and threshold (1500) the step stays well below
+    # max_step (round(1500*0.35)=525), so max_step is a safety clamp, not the
+    # binding constraint at defaults.
+    assert ab.step_toward(0, CFG.bulk_threshold, CFG) == round(CFG.bulk_threshold * CFG.gain)
+    # Bulk mode (|error| > bulk_threshold): the step is min(bulk_step,|error|),
+    # capped at bulk_step for very large errors.
+    assert ab.step_toward(0, NORM, CFG) == CFG.bulk_step
+    assert ab.step_toward(NORM, 0, CFG) == NORM - CFG.bulk_step
 
 def test_step_toward_respects_floor():
     assert ab.step_toward(CFG.floor, 0, CFG) == CFG.floor
@@ -94,6 +101,147 @@ def test_step_toward_converges_without_overshoot():
         current = ab.step_toward(current, target, CFG)
         assert CFG.floor <= current <= target  # never overshoots upward target
     assert abs(current - target) <= CFG.deadband  # parks inside the deadband
+
+
+# ---------------------------------------------------------------------------
+# Two-mode controller (bulk / near)
+# ---------------------------------------------------------------------------
+
+def test_bulk_mode_caps_step_at_bulk_step():
+    # |error| > bulk_threshold uses signed min(bulk_step, |error|); for a very
+    # large error the step is exactly bulk_step.
+    assert ab.step_toward(0, NORM, CFG) - 0 == CFG.bulk_step
+    assert ab.step_toward(NORM, 0, CFG) == NORM - CFG.bulk_step
+    # An error just above the threshold but below bulk_step snaps the whole
+    # remaining error in one tick (min(bulk_step, |error|) == |error|).
+    err = CFG.bulk_threshold + 1
+    low, high = CFG.floor, CFG.floor + err
+    assert ab.step_toward(low, high, CFG) == high
+    assert ab.step_toward(high, low, CFG) == low
+
+def test_near_mode_matches_proportional():
+    # |error| <= bulk_threshold uses the existing rounded proportional step
+    # clamped to max_step — equivalence to the old single-mode controller.
+    for err in (11, 50, 200, 1000, CFG.bulk_threshold):
+        cur, tgt = 4000, 4000 + err
+        expected_step = clamp(round(err * CFG.gain), -CFG.max_step, CFG.max_step)
+        assert ab.step_toward(cur, tgt, CFG) == clamp(cur + expected_step,
+                                                      CFG.floor, NORM)
+        # and the other direction
+        cur, tgt = 4000 + err, 4000
+        assert ab.step_toward(cur, tgt, CFG) == clamp(cur - expected_step,
+                                                      CFG.floor, NORM)
+
+def test_step_magnitude_monotone_across_boundary():
+    # The step magnitude is non-decreasing as |error| grows across the
+    # near/bulk boundary (no dip at the threshold).
+    base = CFG.floor
+    prev_step = 0
+    for err in range(NORM - base + 1):
+        step_up = ab.step_toward(base, base + err, CFG) - base
+        assert step_up >= prev_step, (err, prev_step, step_up)
+        prev_step = step_up
+
+def test_no_overshoot_exhaustive_default_range():
+    # Exercise every in-range error magnitude in both directions.
+    low, high = CFG.floor, NORM
+    for err in range(high - low + 1):
+        up = ab.step_toward(low, low + err, CFG)
+        down = ab.step_toward(high, high - err, CFG)
+        if err <= CFG.deadband:
+            assert up == low and down == high
+        else:
+            assert low < up <= low + err, (err, up)
+            assert high - err <= down < high, (err, down)
+
+def test_tuned_near_gain_cannot_cross_target():
+    cfg = ab.replace(CFG, gain=2.0)
+    assert ab.step_toward(5000, 5050, cfg) == 5050
+    assert ab.step_toward(5000, 4950, cfg) == 4950
+
+def test_full_scale_settle_within_eight_ticks():
+    # Pure control (step_toward only) settles a full-scale swing in <= 8 ticks;
+    # the default config lands in 5.
+    up_ticks = 0
+    cur = CFG.floor
+    while abs(cur - NORM) > CFG.deadband:
+        cur = ab.step_toward(cur, NORM, CFG)
+        up_ticks += 1
+        assert up_ticks <= 8
+    assert up_ticks == 5                                  # default lands in 5
+    down_ticks = 0
+    cur = NORM
+    while abs(cur - CFG.floor) > CFG.deadband:
+        cur = ab.step_toward(cur, CFG.floor, CFG)
+        down_ticks += 1
+        assert down_ticks <= 8
+    assert down_ticks == 5
+
+def test_env_overrides_bulk_step_and_threshold():
+    # AB_BULK_STEP / AB_BULK_THRESHOLD override the defaults and are parsed
+    # safely (invalid values fall back to the default with a warning).
+    import os as _os
+    saved = {}
+    for k in ("AB_BULK_STEP", "AB_BULK_THRESHOLD"):
+        if k in _os.environ:
+            saved[k] = _os.environ[k]
+    try:
+        _os.environ["AB_BULK_STEP"] = "500"
+        _os.environ["AB_BULK_THRESHOLD"] = "100"
+        cfg = ab.Config.from_env()
+        assert cfg.bulk_step == 500
+        assert cfg.bulk_threshold == 100
+        # With these overrides, an error of 500 (>100) steps exactly 500.
+        assert ab.step_toward(0, 500, cfg) == 500
+        # An error of 50 (<=100) uses near-mode proportional.
+        assert ab.step_toward(4000, 4050, cfg) == 4000 + clamp(round(50 * cfg.gain),
+                                                               -cfg.max_step, cfg.max_step)
+        # Invalid (non-integer) and negative values fall back to defaults.
+        _os.environ["AB_BULK_STEP"] = "notanint"
+        _os.environ["AB_BULK_THRESHOLD"] = "-5"
+        cfg2 = ab.Config.from_env()
+        assert cfg2.bulk_step == ab.Config.bulk_step
+        assert cfg2.bulk_threshold == ab.Config.bulk_threshold
+        # Missing env uses defaults.
+        del _os.environ["AB_BULK_STEP"]
+        del _os.environ["AB_BULK_THRESHOLD"]
+        cfg3 = ab.Config.from_env()
+        assert cfg3.bulk_step == ab.Config.bulk_step
+        assert cfg3.bulk_threshold == ab.Config.bulk_threshold
+    finally:
+        for k in ("AB_BULK_STEP", "AB_BULK_THRESHOLD"):
+            if k in _os.environ:
+                del _os.environ[k]
+        for k, v in saved.items():
+            _os.environ[k] = v
+
+def test_bulk_disabled_falls_back_to_near():
+    # bulk_step <= 0 disables bulk mode entirely (falls back to near-mode
+    # proportional for all errors), so the controller behaves like the old
+    # single-mode proportional loop.
+    cfg = ab.replace(CFG, bulk_step=0)
+    assert ab.step_toward(0, NORM, cfg) == clamp(round(NORM * cfg.gain),
+                                                 -cfg.max_step, cfg.max_step)
+    assert ab.step_toward(NORM, 0, cfg) == NORM - clamp(round(NORM * cfg.gain),
+                                                       -cfg.max_step, cfg.max_step)
+
+def test_convergence_tracks_curve_end_to_end():
+    # End-to-end (step_once with fake hardware): a full-scale ambient swing
+    # settles within the pure-control bound once the EWMA catches up. The
+    # pure-control 5-tick target is a fixed-target bound; the EWMA adds lag,
+    # so allow generous headroom here (this is not the pure-control bound).
+    bl = FakeBacklight(max_raw=509, initial_raw=10)   # ~197 norm ~ floor
+    sensor = FakeSensor(lux=0)                        # curve floor
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=None)
+    state = _anchor(state, hw, CFG)
+    sensor.lux = 1000
+    target = clamp(NORM + state.pref_offset, CFG.floor, NORM)
+    for _ in range(60):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert abs(state.current - target) <= CFG.deadband
+    assert abs(bl.brightness - bl.raw_for(target, CFG)) <= 1
 
 
 # ---------------------------------------------------------------------------
@@ -441,7 +589,7 @@ def test_single_raw_step_not_flagged_as_manual():
                             lux_s=None, last_raw=bl.brightness)
     state = _anchor(state, hw, CFG)
     pref_before = state.pref_offset
-    # Now the live raw drifts by exactly 1 raw step (below manual_raw_delta=2).
+    # The live raw drifts by one step, below the manual threshold.
     bl.brightness = bl.brightness + 1
     state, w = ab.step_once(state, hw, CFG)
     # Not flagged as manual -> no preference change.
@@ -457,14 +605,9 @@ def test_multi_raw_step_flagged_as_manual():
     sensor = FakeSensor(lux=100)                     # curve 4000
     hw = FakeHardware(bl, sensor)
     state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
-                            lux_s=None, last_raw=bl.brightness,
-                            divergence_count=0, ticks_since_write=0)
+                            lux_s=None, last_raw=None)
     state = _anchor(state, hw, CFG)
-    # Settle well past the post-write grace (anchor writes nothing, so
-    # ticks_since_write just keeps climbing; ensure we are out of grace).
-    for _ in range(CFG.manual_settle_grace):
-        state, _ = ab.step_once(state, hw, CFG)
-    assert state.ticks_since_write >= CFG.manual_settle_grace
+    assert state.ticks_since_write is None           # no changed-raw write yet
     pref_before = state.pref_offset
     last_raw_before = state.last_raw
     # User raises brightness by 50 raw steps (~982 normalized) and holds it.
@@ -626,10 +769,11 @@ def test_jitter_below_delta_not_flagged_near_threshold():
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
     pref0 = state.pref_offset
-    # Sustained 3-raw-step jitter (just below delta): never qualifies.
-    bl.brightness = 200 + 3
-    for _ in range(20):
-        state, w = ab.step_once(state, hw, CFG)
+    # Repeated ±2-raw jitter and sustained 3-raw drift never qualify.
+    for jitter in [0, 1, 2, 1, 0, -1, -2, -1] * 16 + [3] * 20:
+        bl.brightness = 200 + jitter
+        state, write = ab.step_once(state, hw, CFG)
+        assert write is None
         assert state.pref_offset == pref0            # never recorded as manual
         assert state.last_raw == 200                 # baseline never consumed
         assert state.divergence_count == 0           # not even counted
@@ -646,7 +790,7 @@ def test_exact_three_persistent_threshold_samples():
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
     pref0 = state.pref_offset
-    bl.brightness = 260                              # +60 raw, well above delta
+    bl.brightness = 200 + CFG.manual_raw_delta        # exactly at the threshold
     state, _ = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 1
     assert state.pref_offset == pref0 and state.last_raw == 200
@@ -863,23 +1007,24 @@ def test_ramp_proceeds_during_grace_when_live_matches_last_write():
     assert state.current > round(85 * NORM / 509)
 
 def test_no_initial_grace_before_first_write():
-    # An initial grace before the first actual write is not applied: the very
-    # first ramp step (post-anchor, live matching the anchored raw) writes.
     bl = FakeBacklight(max_raw=509, initial_raw=85)
     sensor = FakeSensor(lux=2)
     hw = FakeHardware(bl, sensor)
     state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
-                            lux_s=None, last_raw=bl.brightness,
-                            divergence_count=0, ticks_since_write=0)
-    # Anchor (no write on the anchor tick by construction).
-    state = _anchor(state, hw, CFG)
+                            lux_s=None, last_raw=None)
+    # The first valid sample anchors to the actual raw, not the startup read.
+    bl.brightness = 90
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.last_raw == 90
+    assert state.ticks_since_write is None
+    # A change right after anchoring can qualify without any settle grace.
+    bl.brightness = 100
+    for count in (1, 2, 0):
+        state, write = ab.step_once(state, hw, CFG)
+        assert state.divergence_count == count
+        assert write is None
+    assert state.last_raw == 100
     assert bl.writes == 0
-    # Raise ambient; the first post-anchor ramp tick should write immediately
-    # (no initial grace to wait out).
-    sensor.lux = 700
-    state, w = ab.step_once(state, hw, CFG)
-    assert w is not None
-    assert bl.writes == 1
 
 
 
