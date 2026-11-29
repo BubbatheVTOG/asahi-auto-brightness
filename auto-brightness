@@ -23,35 +23,10 @@ Control loop (two-mode, first-order proportional):
   - 0 lux is a valid dark reading: the curve maps it to the floor brightness;
     a stuck-at-zero sensor simply holds the screen at the floor in the dark
 
-Manual adjustments set a preference, they do not pause auto-brightness:
-  - an additive offset from the curve is recorded when the user changes
-    brightness (detected every tick, during ramps and while idle). The offset
-    is bounded only to ±NORM_MAX so any manual setting is respected; the only
-    clamping is the output safety clamp to [floor, NORM_MAX].
-  - detection is quantization-aware AND persistence-aware:
-    * the user is assumed to have adjusted brightness only when the live raw
-      backlight differs from the raw of our last successful write by
-      >= manual_raw_delta raw steps (default 4). Smaller drift (our own
-      write's rounding, or readback jitter) is not flagged.
-    * the divergence must persist for manual_divergence_ticks consecutive
-      ticks (default 3) before it is accepted as a manual input. A transient
-      divergence that resets before the third tick is ignored.
-    * after each successful write that changes the raw output, the detector
-      enters a settle grace of manual_settle_grace ticks (default 30, ~3s at
-      10Hz): divergence during grace is presumed hardware settling, not user
-      input, and is not counted. An initial grace before the first write is
-      not applied.
-    * redundant writes are skipped without resetting grace.
-    * a qualifying raw mismatch pauses ramp writes during grace or
-      confirmation, so the daemon does not erase a possible manual input.
-    * manual is only accepted on a usable sensor read; a divergence observed
-      while the sensor read failed is not counted and never consumes the raw
-      baseline.
-  - the auto target becomes clamp(curve_target + pref_offset, floor, NORM_MAX),
-    so ambient shifts continue to move brightness along the curve, preserving
-    the user's relative preference
-  - on startup the offset is anchored to the current backlight so a restart
-    never immediately changes the user's last brightness
+Manual adjustments teach a brightness for similar ambient light levels.
+The daemon confirms persistent raw changes outside its settle grace but
+uses lux from the start of the adjustment. It blends between learned bands
+and saves them in the user's state directory.
 
 Usage:
   auto-brightness [--debug]
@@ -68,12 +43,15 @@ Environment overrides (mainly for testing):
 
 import argparse
 import glob
+import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Optional
 
 NORM_MAX = 10000          # internal brightness scale (0..NORM_MAX)
@@ -157,10 +135,11 @@ class Config:
 class ControlState:
     """Mutable-by-replacement control state carried across ticks.
 
-    `current` is the brightness we believe is on the hardware (the last value
-    we successfully wrote, or the user's value we accepted). `pref_offset` is
-    the additive preference the user has expressed over the curve (clamped
-    only to ±NORM_MAX; the output safety clamp keeps writes in range).
+    `current` is the brightness last commanded or accepted. `pref_offset`
+    anchors the fallback curve on startup if there is no saved profile; it
+    does not change when the user teaches a new brightness.
+    `preferences` is a sorted tuple of (ambient lux, normalized brightness).
+    `pending_lux` captures the first usable lux sample of a raw mismatch.
     `last_raw` is the last accepted raw backlight value (from startup, a
     successful write, or a confirmed manual adjustment).
     `lux_s` is the EWMA-smoothed lux, or None before the first valid sample.
@@ -175,6 +154,8 @@ class ControlState:
     last_raw: Optional[int]
     divergence_count: int = 0
     ticks_since_write: Optional[int] = None
+    preferences: tuple[tuple[int, int], ...] = ()
+    pending_lux: Optional[int] = None
 
 
 def clamp(value, lo, hi):
@@ -197,6 +178,57 @@ def lux_to_brightness(lux, curve=LUX_CURVE):
         )
     return int(round(pct / 100.0 * NORM_MAX))
 
+def preference_radius(preferences, index):
+    center = preferences[index][0]
+    radius = max(1.0, 0.20 * center)
+    # Leave a transition between distinct settings with overlapping bands.
+    if index:
+        radius = min(radius, (center - preferences[index - 1][0]) / 3)
+    if index + 1 < len(preferences):
+        radius = min(radius, (preferences[index + 1][0] - center) / 3)
+    return radius
+
+
+def learn_preference(preferences, lux, brightness, config):
+    lux = clamp(lux, 0, LUX_CURVE[-1][0])
+    brightness = clamp(brightness, config.floor, NORM_MAX)
+    center = next((center for i, (center, _) in enumerate(preferences)
+                   if abs(lux - center) <= preference_radius(preferences, i)), lux)
+    updated = dict(preferences)
+    updated[center] = brightness
+    return tuple(sorted(updated.items()))
+
+
+def brightness_target(lux, state, config):
+    """Hold learned settings near their center and blend between bands."""
+    max_lux = LUX_CURVE[-1][0]
+    lux = clamp(lux, 0, max_lux)
+
+    def fallback(sample):
+        return clamp(lux_to_brightness(sample) + state.pref_offset,
+                     config.floor, NORM_MAX)
+
+    preferences = state.preferences
+    if not preferences:
+        return fallback(lux)
+
+    # Narrow touching bands to leave a transition between distinct settings.
+    knots = []
+    for i, (center, level) in enumerate(preferences):
+        radius = preference_radius(preferences, i)
+        knots.extend(((max(0, center - radius), level),
+                      (min(max_lux, center + radius), level)))
+    if knots[0][0] > 0:
+        knots.insert(0, (0, fallback(0)))
+    if knots[-1][0] < max_lux:
+        knots.append((max_lux, fallback(max_lux)))
+
+    for (lo, b0), (hi, b1) in zip(knots, knots[1:]):
+        if lux <= hi:
+            return round(b0 + (lux - lo) / (hi - lo) * (b1 - b0))
+    return knots[-1][1]
+
+
 def step_toward(current, target, config):
     """One control step: two-mode proportional, clamped, deadbanded.
 
@@ -213,7 +245,7 @@ def step_toward(current, target, config):
         step = clamp(round(distance * config.gain), 0, min(config.max_step, distance))
     return clamp(current + (step if err > 0 else -step), config.floor, NORM_MAX)
 
-def tick(state, raw_lux, actual, manual, config):
+def tick(state, raw_lux, actual, manual, config, *, manual_lux=None):
     """One pure control tick.
 
     Inputs:
@@ -237,28 +269,25 @@ def tick(state, raw_lux, actual, manual, config):
 
     # 0 lux is a valid dark reading; the curve maps it to the floor.
     lux_s = ema(state.lux_s, raw_lux, config.ema)
-    curve_target = clamp(lux_to_brightness(lux_s), config.floor, NORM_MAX)
 
-    # First valid sample: anchor the preference to the user's current
-    # brightness so a restart never immediately changes it. No write.
+    # Start from the live backlight. Anchor the fallback only on the first
+    # run, so a saved profile isn't shifted by a boot-time brightness value.
     if not state.anchored:
         base = actual if actual is not None else state.current
-        pref_offset = base - curve_target
-        return replace(state, current=base, pref_offset=pref_offset,
+        default = clamp(lux_to_brightness(lux_s), config.floor, NORM_MAX)
+        offset = 0 if state.preferences else base - default
+        return replace(state, current=base, pref_offset=offset,
                        anchored=True, lux_s=lux_s), None
 
-    # User changed brightness (during a ramp or while parked): record the
-    # preference offset and accept the user's value. No write — the user
-    # already set it. The offset is clamped to ±NORM_MAX only so any manual
-    # setting is respected; the output safety clamp (below) keeps the
-    # written value within [floor, NORM_MAX].
     if manual is not None:
-        pref_offset = clamp(manual - curve_target, -NORM_MAX, NORM_MAX)
-        return replace(state, current=manual, pref_offset=pref_offset,
+        # Confirm at the current tick, but learn the light level at which the
+        # user actually adjusted the display, not the light after the delay.
+        observed_lux = raw_lux if manual_lux is None else manual_lux
+        preferences = learn_preference(state.preferences, observed_lux, manual, config)
+        return replace(state, current=manual, preferences=preferences,
                        lux_s=lux_s), None
 
-    # Auto-track: ramp toward the curve shifted by the user's preference.
-    target = clamp(curve_target + state.pref_offset, config.floor, NORM_MAX)
+    target = clamp(brightness_target(lux_s, state, config), config.floor, NORM_MAX)
     new_value = step_toward(state.current, target, config)
     if new_value == state.current:
         return replace(state, lux_s=lux_s), None
@@ -413,6 +442,58 @@ def log(message):
     print(f"auto-brightness: {message}", flush=True)
 
 
+def preference_path():
+    root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    return root / "asahi-auto-brightness" / "preferences.json"
+
+
+def load_preferences(path):
+    try:
+        with path.open() as f:
+            saved = json.load(f)
+        if not isinstance(saved, dict) or saved.get("version") != 1:
+            raise ValueError("unsupported preference format")
+        points = saved.get("preferences")
+        if not isinstance(points, list):
+            raise ValueError("missing preferences")
+        preferences = {}
+        for point in points:
+            if (not isinstance(point, list) or len(point) != 2
+                    or any(type(value) is not int for value in point)):
+                raise ValueError("invalid preference")
+            lux, brightness = point
+            if not (0 <= lux <= LUX_CURVE[-1][0] and 0 <= brightness <= NORM_MAX
+                    and lux not in preferences):
+                raise ValueError("invalid or duplicate preference")
+            preferences[lux] = brightness
+        return tuple(sorted(preferences.items()))
+    except FileNotFoundError:
+        return ()
+    except (OSError, ValueError) as err:
+        log(f"cannot load preferences from {path}: {err}")
+        return ()
+
+
+def save_preferences(path, preferences):
+    temp = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            json.dump({"version": 1, "preferences": preferences}, f)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        temp.replace(path)
+    except OSError as err:
+        log(f"cannot save preferences to {path}: {err}")
+        if temp is not None:
+            try:
+                temp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Main loop
 # ---------------------------------------------------------------------------
@@ -434,24 +515,28 @@ def step_once(state, hardware, config):
     if age is not None:
         state = replace(state, ticks_since_write=age + 1)
 
+    diverging = (state.anchored and live_raw is not None and prev_last_raw is not None
+                 and abs(live_raw - prev_last_raw) >= config.manual_raw_delta)
+    pending_lux = None
+    if diverging:
+        pending_lux = state.pending_lux if state.pending_lux is not None else raw_lux
+
     if raw_lux is None:
-        return replace(state, divergence_count=0), None
+        return replace(state, divergence_count=0, pending_lux=pending_lux), None
 
     if not state.anchored:
         state, _ = tick(state, raw_lux, actual, None, config)
         return replace(state, last_raw=live_raw if live_raw is not None else prev_last_raw), None
 
-    diverging = (live_raw is not None and prev_last_raw is not None
-                 and abs(live_raw - prev_last_raw) >= config.manual_raw_delta)
     count = state.divergence_count + 1 if diverging and not in_grace else 0
-    if count >= config.manual_divergence_ticks:
-        state, _ = tick(state, raw_lux, actual, actual, config)
+    if diverging and count >= config.manual_divergence_ticks:
+        state, _ = tick(state, raw_lux, actual, actual, config, manual_lux=pending_lux)
         log(f"manual brightness change detected (raw ours={prev_last_raw} "
-            f"user={live_raw}), recording offset {state.pref_offset:+d}")
-        return replace(state, last_raw=live_raw, divergence_count=0), None
+            f"user={live_raw}), learned {actual / 100:.1f}% at {pending_lux} lux")
+        return replace(state, last_raw=live_raw, divergence_count=0, pending_lux=None), None
 
     state, write_target = tick(state, raw_lux, actual, None, config)
-    state = replace(state, divergence_count=count)
+    state = replace(state, divergence_count=count, pending_lux=pending_lux)
     if write_target is None:
         return state, None
 
@@ -488,16 +573,22 @@ def run(hardware, config):
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
+    path = preference_path()
+    preferences = load_preferences(path)
+    log(f"loaded {len(preferences)} brightness preferences from {path}")
     state = ControlState(current=current, pref_offset=0, anchored=False,
-                         lux_s=None, last_raw=None)
+                         lux_s=None, last_raw=None, preferences=preferences)
 
     while True:
         time.sleep(config.poll)
+        previous = state.preferences
         state, write_target = step_once(state, hardware, config)
+        if state.preferences != previous:
+            save_preferences(path, state.preferences)
         if config.debug:
             lux_str = f"{state.lux_s:.1f}" if state.lux_s is not None else "-"
             log(f"tick lux_s={lux_str} cur={state.current} "
-                f"pref={state.pref_offset:+d} write={write_target}")
+                f"learned={len(state.preferences)} write={write_target}")
 
 
 def main():

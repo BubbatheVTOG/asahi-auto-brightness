@@ -4,7 +4,7 @@ Automatic display brightness based on the ambient light sensor (ALS) for Apple S
 
 > **Fork note:** this fork makes three changes against upstream:
 > 1. **Backend:** KDE's ScreenBrightness D-Bus API → plain sysfs (direct writes, with `brightnessctl` fallback), so it works on non-KDE desktops (e.g. Hyprland) with no KDE dependencies.
-> 2. **Control loop:** EWMA-smoothed lux feeds a two-mode ramp. Large errors get a faster bulk step. Small errors ease toward the target. **0 lux is a valid dark reading** and manual brightness changes set a relative preference instead of pausing auto-brightness.
+> 2. **Control loop:** EWMA-smoothed lux feeds a two-mode ramp. Large errors get a faster bulk step. Small errors ease toward the target. **0 lux is a valid dark reading** and manual brightness changes teach the daemon a light-specific preference instead of pausing auto-brightness.
 > 3. **Refactor & tests:** tuning constants live in an immutable `Config` dataclass and all control math is pure, with deterministic tests in `tests/`.
 >
 > Upstream targets KDE Plasma 6+ on the fixed-step ramp.
@@ -23,7 +23,7 @@ The daemon reads lux directly from the IIO sensor sysfs node, smooths it with an
 
 Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultus/macbook-ambient-sensor)):
 - **Two-mode ramp** — fast bulk moves and proportional easing near the target
-- **Manual adjustments set a preference, not a pause** — turning the brightness up or down records an additive offset from the curve (bounded only to the output range, so any setting is respected); ambient changes keep tracking along the curve, preserving your relative preference
+- **Learns your preferences** — remembers distinct screen brightness settings for similar ambient light levels
 - **0 lux is a valid dark reading** — the curve maps it to the floor; no special-cased zero-lux rejection
 - **No desktop dependencies** — works on Hyprland and other non-KDE sessions
 - **Minimum brightness floor** — prevents black screen
@@ -31,12 +31,11 @@ Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultu
 
 ## Manual adjustments and preference tracking
 
-Turning brightness up or down (brightness keys, a slider, or `brightnessctl`) does **not** pause auto-brightness. Instead the daemon records a **preference offset**: the difference between what you set and the curve's target for the current ambient light.
+A confirmed brightness-key or slider adjustment teaches the daemon a screen brightness for the ambient light it first observed during the adjustment, not the light after the confirmation delay.
 
-- The offset is **additive** to the curve target: `target = curve(lux) + pref_offset`, so when the room brightens or dims, brightness keeps tracking the curve *relative* to your preference. If you like the screen ~20% brighter than the curve at the current light level, you keep being ~20% brighter as the light changes.
-- The offset is **bounded only to the output range** — it is clamped to ±100% of the normalized range, and the written brightness is then clamped to `[floor, NORM_MAX]`. There is no artificial cap that would gradually undo an extreme manual setting: whatever you choose is respected, with only the floor/max output clamp applied. A manual adjustment to the floor in a bright room, or to maximum in a dim room, is held (the auto target saturates at the floor/max and resumes tracking the curve relative to your preference once ambient moves away from the saturation point).
-- The offset lives in **memory only** — it is not persisted to disk. Restarting the daemon resets it.
-- On **startup**, before the first valid lux sample, the daemon **anchors** the offset to your current backlight brightness (it reads the live brightness and the curve's target at the first lux sample and sets `pref_offset = current - curve_target`). This means restarting the daemon never immediately changes your last brightness: your screen stays where it was, and only subsequent ambient changes move it, continuing to track the curve relative to that anchored preference. Because the anchor is unbounded, a restart at an extreme brightness (e.g. at the floor) is preserved too — the floor/max output clamp only ever applies to the *written* value, never to the stored offset.
+- Nearby readings reuse the same setting (±20%, at least 1 lux for an isolated setting). The bands narrow when needed to leave room to blend between distinct preferences.
+- Separate bands keep separate settings. The daemon blends between bands and uses the default curve's values at unlearned endpoints. Readings at and above the curve's brightest point share one range.
+- The daemon saves preferences to `$XDG_STATE_HOME/asahi-auto-brightness/preferences.json` (default: `~/.local/state/asahi-auto-brightness/preferences.json`). On restart it starts from the current brightness and ramps toward the learned target. With no saved preferences, it anchors the fallback curve to the current brightness at startup.
 
 The daemon checks the **raw** backlight against its last accepted setting, during ramps and while idle:
 
@@ -44,7 +43,7 @@ The daemon checks the **raw** backlight against its last accepted setting, durin
 - After a successful write that changes the raw value, the daemon waits 30 ticks (~3 s at the default poll rate) before counting mismatches. Redundant writes do not restart this grace period, and there is no grace period before the first write.
 - A mismatch of 4 or more steps holds ramp writes while the daemon waits or confirms the change. This avoids overwriting a possible manual adjustment. The ramp continues normally when there is no qualifying mismatch.
 
-When the daemon accepts manual input, it logs `manual brightness change detected` with the old and new raw values and the new offset.
+When the daemon accepts manual input, it logs `manual brightness change detected` with the old and new raw values and the ambient light used to learn the preference.
 
 ### Manual detection tuning
 
@@ -54,11 +53,11 @@ When the daemon accepts manual input, it logs `manual brightness change detected
 | `manual_divergence_ticks` | 3 | Consecutive diverging ticks required before a divergence is accepted as manual. Raises the bar against transient drift; a held manual change still qualifies promptly. |
 | `manual_settle_grace` | 30 | Ticks after a successful changed-raw write during which divergence is presumed hardware settling, not user input (~3 s at the default 10 Hz poll). Only re-armed by a write that changes the raw. |
 
-Earlier versions paused auto-brightness after a manual change until ambient light shifted by at least 75%, with a 5-lux minimum. That pause/resume rule no longer applies: ambient changes track the curve plus the preference offset without a 75% reset.
+Earlier versions paused auto-brightness after a manual change until ambient light shifted by at least 75%, with a 5-lux minimum. That pause/resume rule no longer applies: ambient changes follow the learned profile without a 75% reset.
 
 ## Zero lux
 
-A 0 lux reading is treated as a valid dark reading, not a sensor error. The `LUX_CURVE` maps 0 lux to 2% brightness (the floor), so in the dark the screen dims to the floor — relative to any preference offset you've set (e.g. +500 over the curve lands at `clamp(200 + 500, floor, NORM_MAX)` = 700 in the dark). A sensor that is stuck at zero (for example, a missing calibration file) therefore holds the screen at the floor (or floor + preference) in the dark — it does not drive the screen black, and it does not pause auto-brightness. See [Troubleshooting](#troubleshooting) for the stuck-at-zero case.
+0 lux is a valid dark reading. The default curve maps it to the 2% floor, but you can teach the daemon a different setting for darkness.
 
 ## Prerequisites
 
@@ -146,7 +145,7 @@ The manual copy to `/lib/firmware/apple/` is a plain on-disk file, independent o
 
 ## Desktop Integration
 
-The daemon sets brightness directly on the `apple-panel-bl` (or first available) backlight sysfs device, via sysfs writes or `brightnessctl -d <device>`. Manual brightness changes (e.g. brightness keys bound to `brightnessctl`) are detected by comparing the current value against the daemon's last successful write; auto-brightness then records the difference as a preference offset and continues tracking the curve relative to that preference.
+The daemon sets brightness directly on the `apple-panel-bl` (or first available) backlight sysfs device, via sysfs writes or `brightnessctl -d <device>`. Manual brightness changes (e.g. brightness keys bound to `brightnessctl`) are detected by comparing the current value against the daemon's last successful write; auto-brightness records the setting for the ambient light at the start of that adjustment.
 
 No KDE components or D-Bus APIs are required.
 
@@ -186,7 +185,7 @@ mkdir -p /tmp/abtest/bl
 echo 460 > /tmp/abtest/als
 echo 300 > /tmp/abtest/bl/brightness
 echo 509 > /tmp/abtest/bl/max_brightness
-ALS_SENSOR=/tmp/abtest/als ALS_BACKLIGHT=/tmp/abtest/bl ./auto-brightness --debug
+XDG_STATE_HOME=/tmp/abtest/state ALS_SENSOR=/tmp/abtest/als ALS_BACKLIGHT=/tmp/abtest/bl ./auto-brightness --debug
 ```
 
 Then rewrite `/tmp/abtest/als` or `/tmp/abtest/bl/brightness` (simulating user input) and watch the daemon respond.
@@ -209,7 +208,7 @@ All tuning lives in the frozen `Config` dataclass. The environment variables bel
 | `manual_divergence_ticks` | 3 | — | Consecutive diverging ticks required before a divergence is accepted as manual |
 | `manual_settle_grace` | 30 | — | Ticks after a successful changed-raw write during which divergence is presumed settling, not user input (~3 s at 10 Hz) |
 
-The preference offset is clamped to ±`NORM_MAX` (the full normalized range) and is not separately configurable; the written brightness is then clamped to `[floor, NORM_MAX]`.
+All target values are clamped to `[floor, NORM_MAX]`.
 
 ## Tested Hardware
 
@@ -224,7 +223,7 @@ The preference offset is clamped to ±`NORM_MAX` (the full normalized range) and
 
 **Brightness doesn't change**: Check `systemctl --user status auto-brightness` and `journalctl --user -u auto-brightness` for errors.
 
-**Restarting the daemon changed my brightness**: It should not. On startup the daemon anchors its preference offset to your current backlight so the first auto tick targets (approximately) your current brightness; only subsequent ambient changes move it. If you see an immediate jump on restart, check that the sensor is reporting a valid lux value at startup.
+**Restarting the daemon changed my brightness**: When there are saved preferences, the daemon ramps toward the saved profile for the current light.
 
 ## License
 

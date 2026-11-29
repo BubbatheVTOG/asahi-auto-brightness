@@ -5,9 +5,7 @@ Covers:
   - the piecewise lux->brightness curve (endpoints, monotonicity, knots)
   - EWMA smoothing
   - the proportional step_toward controller
-  - preference offset semantics (manual adjustments set an additive offset
-    bounded only to ±NORM_MAX; auto-tracking continues relative to it,
-    including during active ramps and for extreme manual settings)
+  - learning and storing distinct brightness preferences by ambient-light band
   - 0 lux as a valid dark reading (mapped to the floor, not rejected),
     including tracking at 0 lux with a preference
   - startup anchoring: a restart does not immediately change the user's
@@ -33,6 +31,8 @@ Also works under pytest.
 import importlib.machinery
 import importlib.util
 import os
+import tempfile
+from pathlib import Path
 
 _SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        os.pardir, "auto-brightness")
@@ -245,171 +245,40 @@ def test_convergence_tracks_curve_end_to_end():
 
 
 # ---------------------------------------------------------------------------
-# Preference offset (manual adjustments set a preference, not a pause)
+# Learned brightness bands
 # ---------------------------------------------------------------------------
 
 def test_manual_adjustment_records_preference():
-    # Auto-tracking at the curve; user bumps brightness up.
     state = ab.ControlState(current=2000, pref_offset=0, anchored=True,
                             lux_s=100.0, last_raw=102)
-    # curve(100 lux) == 4000; user sets to 6000 (manual flag from shell).
     state, write = ab.tick(state, raw_lux=100, actual=6000, manual=6000, config=CFG)
-    assert write is None                      # no write — user already set it
-    assert state.pref_offset == 6000 - 4000
-    assert state.current == 6000
-
-def test_preference_offset_clamped_to_full_range():
-    # A huge user bump clamps to +NORM_MAX (full range, not an artificial 20%).
-    state = ab.ControlState(current=2000, pref_offset=0, anchored=True,
-                            lux_s=100.0, last_raw=102)
-    state, _ = ab.tick(state, raw_lux=100, actual=NORM, manual=NORM, config=CFG)
-    assert state.pref_offset == NORM - 4000    # actual - curve_target, within ±NORM_MAX
-
-def test_preference_offset_clamped_to_full_range_below():
-    state = ab.ControlState(current=8000, pref_offset=0, anchored=True,
-                            lux_s=100.0, last_raw=400)
-    state, _ = ab.tick(state, raw_lux=100, actual=0, manual=0, config=CFG)
-    assert state.pref_offset == 0 - 4000       # actual - curve_target, within ±NORM_MAX
-
-def test_auto_tracking_keeps_relative_preference():
-    # User prefers +1000 over the curve at 100 lux (curve 4000 -> target 5000).
-    state = ab.ControlState(current=5000, pref_offset=1000, anchored=True,
-                            lux_s=100.0, last_raw=255)
-    # Ambient rises to 200 lux (curve 6000); auto target should be 6000+1000=7000.
-    state, write = ab.tick(state, raw_lux=200, actual=state.current,
-                           manual=None, config=CFG)
-    assert write is not None
-    assert CFG.floor < write <= 7000
-    # A few more ticks converge to 7000.
-    for _ in range(50):
-        state, write = ab.tick(state, raw_lux=200, actual=state.current,
-                               manual=None, config=CFG)
-        if write is None:
-            break
-    assert abs(state.current - clamp(6000 + 1000, CFG.floor, NORM)) <= CFG.deadband
-
-def test_manual_adjustment_during_active_ramp():
-    # Ramp in progress: curve target 9000, currently at 4000.
-    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
-                            lux_s=700.0, last_raw=204)
-    state, write = ab.tick(state, raw_lux=700, actual=4000,
-                           manual=None, config=CFG)
-    assert write is not None and write > 4000   # ramping up
-    state = ab.replace(state, current=write)    # shell wrote it
-    # Mid-ramp the user drops brightness to 2000 (well below curve 9200).
-    state, write = ab.tick(state, raw_lux=700, actual=2000,
-                           manual=2000, config=CFG)
-    assert write is None                       # accepted user value, no write
-    assert state.current == 2000
-    assert state.pref_offset == clamp(2000 - 9200, -NORM, NORM)
-    # Auto-tracking resumes toward curve + preference from the user's value,
-    # not back up toward the bare curve (would reverse the manual adjustment).
-    # The pref-shifted target equals the user's value, so the controller holds
-    # there (no write) — the manual adjustment is preserved, not reversed.
-    state, write = ab.tick(state, raw_lux=700, actual=state.current,
-                           manual=None, config=CFG)
-    target_with_pref = clamp(9200 + state.pref_offset, CFG.floor, NORM)
-    assert target_with_pref == 2000           # pref shifts the target to user's value
-    assert write is None                       # held at the user's value
-    assert state.current == 2000
-    # The bare-curve target (9200) is far above; we are well below it.
-    assert state.current < 9200 - CFG.deadband
-
-def test_preference_does_not_silently_reverse_manual_adjustment():
-    # User set brightness to the floor in a lit room. Auto must not
-    # immediately yank it back up to the bare curve.
-    state = ab.ControlState(current=200, pref_offset=200 - 4000,
-                            anchored=True, lux_s=100.0, last_raw=10)
-    state, write = ab.tick(state, raw_lux=100, actual=200,
-                           manual=None, config=CFG)
-    bare_curve = ab.lux_to_brightness(100)
-    assert bare_curve > 200                    # sanity: curve is above the floor
-    if write is None:
-        assert state.current == 200            # held at the user's value
-    else:
-        assert write <= state.current + CFG.max_step
-        # Should be moving toward curve + pref (near the floor), not the bare curve.
-        assert write < bare_curve - CFG.deadband
+    assert write is None and state.current == 6000
+    assert state.preferences == ((100, 6000),)
+    assert state.pref_offset == 0
 
 
-# ---------------------------------------------------------------------------
-# Extreme manual adjustments are respected (no artificial cap)
-# ---------------------------------------------------------------------------
+def test_similar_lux_updates_existing_band():
+    preferences = ab.learn_preference((), 500, 5100, CFG)
+    state = ab.ControlState(5100, 0, True, 500, 260, preferences=preferences)
+    for lux in (400, 470, 500, 540, 600):
+        assert ab.brightness_target(lux, state, CFG) == 5100
+    assert ab.learn_preference(preferences, 540, 5600, CFG) == ((500, 5600),)
 
-def test_extreme_manual_high_is_respected_next_stable_ticks():
-    # User sets brightness to NORM_MAX in a dim room (curve ~375 at 2 lux).
-    # The offset is large and positive; the auto target is clamped to NORM_MAX,
-    # so subsequent stable-ambient ticks hold at NORM_MAX — the user's choice
-    # is not gradually undone.
-    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
-                            lux_s=2.0, last_raw=204)
-    state, write = ab.tick(state, raw_lux=2, actual=NORM, manual=NORM, config=CFG)
-    assert write is None and state.current == NORM
-    curve_target = ab.lux_to_brightness(2.0)
-    assert state.pref_offset == NORM - curve_target
-    # Stable ambient: several ticks should not move brightness down.
-    for _ in range(5):
-        state, write = ab.tick(state, raw_lux=2, actual=state.current,
-                               manual=None, config=CFG)
-        assert write is None                    # target == current == NORM_MAX
-        assert state.current == NORM
 
-def test_extreme_manual_low_is_respected_next_stable_ticks():
-    # User sets brightness to the floor in a bright room (curve ~9200 at 700 lux).
-    # The offset is large and negative; the auto target clamps to the floor,
-    # so subsequent stable-ambient ticks hold at the floor.
-    state = ab.ControlState(current=9000, pref_offset=0, anchored=True,
-                            lux_s=700.0, last_raw=458)
-    state, write = ab.tick(state, raw_lux=700, actual=CFG.floor,
-                           manual=CFG.floor, config=CFG)
-    assert write is None and state.current == CFG.floor
-    curve_target = ab.lux_to_brightness(700.0)
-    assert state.pref_offset == CFG.floor - curve_target
-    for _ in range(5):
-        state, write = ab.tick(state, raw_lux=700, actual=state.current,
-                               manual=None, config=CFG)
-        assert write is None                    # target == current == floor
-        assert state.current == CFG.floor
+def test_distinct_bands_blend_without_overwriting():
+    preferences = ab.learn_preference(((0, 1500), (500, 5100)), 610, 6500, CFG)
+    state = ab.ControlState(1500, 0, True, 0, 76, preferences=preferences)
+    targets = [ab.brightness_target(lux, state, CFG) for lux in range(1001)]
+    assert targets[0] == targets[1] == 1500
+    assert targets[500] == 5100 and targets[610] == 6500
+    assert 5100 < targets[555] < 6500
+    assert all(0 <= b - a < 100 for a, b in zip(targets, targets[1:]))
 
-def test_extreme_manual_then_ambient_change_tracks_relative():
-    # User sets brightness to 7000 in a dim room (curve ~375 at 2 lux),
-    # giving offset = 7000 - 375 = 6625. When ambient rises to 200 lux
-    # (curve 6000), target = clamp(6000 + 6625, floor, NORM) = NORM (saturated).
-    # When ambient falls back to 2 lux, target = clamp(375 + 6625) = 7000,
-    # below NORM — so brightness falls with the curve, preserving the relative
-    # preference rather than snapping back to the bare curve.
-    state = ab.ControlState(current=4000, pref_offset=0, anchored=True,
-                            lux_s=2.0, last_raw=204)
-    state, _ = ab.tick(state, raw_lux=2, actual=7000, manual=7000, config=CFG)
-    offset = state.pref_offset
-    assert offset == 7000 - 375
-    # Ambient rises to 200 lux; target saturates at NORM.
-    state, write = ab.tick(state, raw_lux=200, actual=state.current,
-                           manual=None, config=CFG)
-    target_high = clamp(6000 + offset, CFG.floor, NORM)
-    assert target_high == NORM                  # extreme offset saturates here
-    for _ in range(200):
-        state, write = ab.tick(state, raw_lux=200, actual=state.current,
-                               manual=None, config=CFG)
-        if write is None:
-            break
-    assert abs(state.current - NORM) <= CFG.deadband
-    # Ambient falls back to 2 lux; the EWMA takes time to drop, so the target
-    # stays saturated at NORM for a while, then falls below NORM and the
-    # controller ramps brightness down toward curve(2) + offset = 7000.
-    target_low = clamp(ab.lux_to_brightness(2.0) + offset, CFG.floor, NORM)
-    assert target_low == 7000                  # no longer saturated at low lux
-    saw_downward = False
-    for _ in range(400):
-        prev = state.current
-        state, write = ab.tick(state, raw_lux=2, actual=state.current,
-                               manual=None, config=CFG)
-        if write is not None and state.current < prev:
-            saw_downward = True
-        if write is None and abs(state.current - target_low) <= CFG.deadband:
-            break
-    assert saw_downward                        # brightness fell with the curve
-    assert abs(state.current - target_low) <= CFG.deadband
+
+def test_learned_brightness_respects_floor_and_maximum():
+    preferences = ab.learn_preference((), 5, 0, CFG)
+    preferences = ab.learn_preference(preferences, 700, NORM + 1, CFG)
+    assert preferences == ((5, CFG.floor), (700, NORM))
 
 
 # ---------------------------------------------------------------------------
@@ -588,12 +457,12 @@ def test_single_raw_step_not_flagged_as_manual():
     state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
                             lux_s=None, last_raw=bl.brightness)
     state = _anchor(state, hw, CFG)
-    pref_before = state.pref_offset
+    pref_before = state.preferences
     # The live raw drifts by one step, below the manual threshold.
     bl.brightness = bl.brightness + 1
     state, w = ab.step_once(state, hw, CFG)
     # Not flagged as manual -> no preference change.
-    assert state.pref_offset == pref_before
+    assert state.preferences == pref_before
     # current tracks the curve target (curve ~4000), not the drifted raw.
     target = clamp(ab.lux_to_brightness(state.lux_s) + state.pref_offset, CFG.floor, NORM)
     assert abs(state.current - target) <= CFG.deadband
@@ -608,22 +477,22 @@ def test_multi_raw_step_flagged_as_manual():
                             lux_s=None, last_raw=None)
     state = _anchor(state, hw, CFG)
     assert state.ticks_since_write is None           # no changed-raw write yet
-    pref_before = state.pref_offset
+    pref_before = state.preferences
     last_raw_before = state.last_raw
     # User raises brightness by 50 raw steps (~982 normalized) and holds it.
     bl.brightness = bl.brightness + 50
     # One diverging tick is not enough (persistence filter).
     state, w = ab.step_once(state, hw, CFG)
-    assert state.pref_offset == pref_before          # not yet accepted
+    assert state.preferences == pref_before          # not yet accepted
     assert state.last_raw == last_raw_before         # baseline not consumed
     # Second diverging tick still not enough.
     state, w = ab.step_once(state, hw, CFG)
-    assert state.pref_offset == pref_before
+    assert state.preferences == pref_before
     assert state.last_raw == last_raw_before
     # Third consecutive diverging tick qualifies and accepts the manual input.
     state, w = ab.step_once(state, hw, CFG)
     assert w is None                                # accepted manual, no write
-    assert state.pref_offset != pref_before         # recorded a preference
+    assert state.preferences != pref_before         # recorded a preference
     assert state.current == bl.get()
     assert state.last_raw == bl.brightness           # baseline updated to user's raw
     assert state.divergence_count == 0               # reset after acceptance
@@ -646,8 +515,6 @@ def test_manual_during_ramp_quantization_aware():
     for _ in range(3):
         state, _ = ab.step_once(state, hw, CFG)
     assert state.current > 374                       # ramping up
-    ramp_current = state.current
-    ramp_last_raw = state.last_raw
     # User drops brightness sharply (many raw steps) and holds it.
     bl.brightness = 50
     # The ramp's last write re-armed the settle grace, so for the next
@@ -663,18 +530,12 @@ def test_manual_during_ramp_quantization_aware():
     # The next tick (first after qualification) has accepted the manual input.
     state, w = ab.step_once(state, hw, CFG)
     assert w is None                                 # accepted manual, no write
-    assert state.pref_offset < 0
+    assert state.preferences == ((700, bl.get()),)
     assert state.current == bl.get()
-    assert state.last_raw == bl.brightness            # baseline consumed
-    # Auto resumes toward curve + pref (well below bare curve), not reversing.
-    bare = ab.lux_to_brightness(700)
-    for _ in range(120):
-        state, w = ab.step_once(state, hw, CFG)
-        if w is None and abs(state.current - (bare + state.pref_offset)) <= CFG.deadband:
-            break
-    target = clamp(bare + state.pref_offset, CFG.floor, NORM)
-    assert abs(state.current - target) <= CFG.deadband
-    assert state.current < bare - CFG.deadband
+    assert state.last_raw == bl.brightness
+    for _ in range(30):
+        state, write = ab.step_once(state, hw, CFG)
+        assert write is None and bl.brightness == 50
 
 
 # ---------------------------------------------------------------------------
@@ -768,13 +629,13 @@ def test_jitter_below_delta_not_flagged_near_threshold():
     sensor = FakeSensor(lux=100)                     # curve 4000
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     # Repeated ±2-raw jitter and sustained 3-raw drift never qualify.
     for jitter in [0, 1, 2, 1, 0, -1, -2, -1] * 16 + [3] * 20:
         bl.brightness = 200 + jitter
         state, write = ab.step_once(state, hw, CFG)
         assert write is None
-        assert state.pref_offset == pref0            # never recorded as manual
+        assert state.preferences == pref0            # never recorded as manual
         assert state.last_raw == 200                 # baseline never consumed
         assert state.divergence_count == 0           # not even counted
     # 4-raw-step drift (at delta) starts counting toward the 3-tick threshold.
@@ -789,18 +650,18 @@ def test_exact_three_persistent_threshold_samples():
     sensor = FakeSensor(lux=100)
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     bl.brightness = 200 + CFG.manual_raw_delta        # exactly at the threshold
     state, _ = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 1
-    assert state.pref_offset == pref0 and state.last_raw == 200
+    assert state.preferences == pref0 and state.last_raw == 200
     state, _ = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 2
-    assert state.pref_offset == pref0 and state.last_raw == 200
+    assert state.preferences == pref0 and state.last_raw == 200
     state, w = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 0               # reset on acceptance
     assert w is None                                  # accepted, no write
-    assert state.pref_offset != pref0
+    assert state.preferences != pref0
     assert state.current == bl.get()
     assert state.last_raw == bl.brightness
 
@@ -813,7 +674,7 @@ def test_reset_before_third_not_accepted():
     sensor = FakeSensor(lux=100)
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     # Two qualifying ticks.
     bl.brightness = 260
     state, _ = ab.step_once(state, hw, CFG)
@@ -824,13 +685,13 @@ def test_reset_before_third_not_accepted():
     bl.brightness = 200
     state, _ = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 0               # reset, not accepted
-    assert state.pref_offset == pref0
+    assert state.preferences == pref0
     assert state.last_raw == 200
     # A subsequent single qualifying tick starts over from 1, not 3.
     bl.brightness = 260
     state, _ = ab.step_once(state, hw, CFG)
     assert state.divergence_count == 1
-    assert state.pref_offset == pref0
+    assert state.preferences == pref0
 
 def test_grace_blocks_detection_then_persistent_divergence_qualifies():
     # After a successful changed-raw write, settle grace suppresses manual
@@ -841,7 +702,7 @@ def test_grace_blocks_detection_then_persistent_divergence_qualifies():
     hw = FakeHardware(bl, sensor)
     # Start in grace (right after a write).
     state = _anchored_state(bl, lux=100, ticks_since_write=0)
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     # Force a real changed-raw write first to establish grace cleanly.
     sensor.lux = 200                                  # curve 6000; ramp up
     wrote = False
@@ -857,7 +718,7 @@ def test_grace_blocks_detection_then_persistent_divergence_qualifies():
     for _ in range(CFG.manual_settle_grace):
         state, _ = ab.step_once(state, hw, CFG)
         assert state.divergence_count == 0           # held at 0 during grace
-        assert state.pref_offset == pref0            # never accepted during grace
+        assert state.preferences == pref0            # never accepted during grace
     # Grace has now expired. Persistent divergence qualifies over 3 ticks.
     for _ in range(CFG.manual_divergence_ticks):
         state, _ = ab.step_once(state, hw, CFG)
@@ -865,13 +726,71 @@ def test_grace_blocks_detection_then_persistent_divergence_qualifies():
     # The accepting tick:
     accepted = False
     for _ in range(2):
-        prev = state.pref_offset
         state, w = ab.step_once(state, hw, CFG)
-        if state.pref_offset != pref0 and state.last_raw == bl.brightness:
+        if state.preferences != pref0 and state.last_raw == bl.brightness:
             accepted = True
             break
     assert accepted
     assert w is None
+
+def test_flashlight_removal_during_confirmation_keeps_both_preferences():
+    bl = FakeBacklight(max_raw=509, initial_raw=76)
+    sensor = FakeSensor(lux=0)
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=0, pref_offset=0)
+
+    # Teach a low setting in the dark, then turn on a bright flashlight.
+    bl.brightness = 34
+    for _ in range(CFG.manual_divergence_ticks):
+        state, _ = ab.step_once(state, hw, CFG)
+    low = bl.get()
+    assert state.preferences == ((0, low),)
+    sensor.lux = 1500
+    for _ in range(60):
+        state, write = ab.step_once(state, hw, CFG)
+        if write is not None and bl.brightness >= 500:
+            break
+    assert write is not None and bl.brightness >= 500 and state.ticks_since_write == 0
+
+    # Set 51% while the light is on. Remove it before the grace period ends.
+    bl.brightness = 260
+    high = bl.get()
+    state, write = ab.step_once(state, hw, CFG)
+    assert write is None and state.pending_lux == 1500
+    sensor.lux = 0
+    for _ in range(CFG.manual_settle_grace + CFG.manual_divergence_ticks - 1):
+        state, write = ab.step_once(state, hw, CFG)
+        assert write is None and bl.brightness == 260
+    assert state.preferences == ((0, low), (1000, high))
+    for _ in range(60):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert bl.brightness == 34
+
+    # A different but similarly bright reading should restore 51%, not 100%.
+    sensor.lux = 950
+    for _ in range(60):
+        state, _ = ab.step_once(state, hw, CFG)
+        assert bl.brightness <= 260
+    assert bl.brightness == 260
+
+
+def test_saved_preferences_reload_and_override_boot_brightness():
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'auto-brightness' / 'preferences.json'
+        assert ab.load_preferences(path) == ()
+        ab.save_preferences(path, ((0, 700), (500, 5100)))
+        points = ab.load_preferences(path)
+        assert points == ((0, 700), (500, 5100))
+        state = ab.ControlState(NORM, 0, False, None, None, preferences=points)
+        state, write = ab.tick(state, 540, NORM, None, CFG)
+        assert write is None
+        for _ in range(60):
+            state, _ = ab.tick(state, 540, None, None, CFG)
+        assert abs(state.current - 5100) <= CFG.deadband
+        assert state.preferences == points
+        path.write_text('{not json')
+        assert ab.load_preferences(path) == ()
+
 
 def test_failed_read_does_not_consume_baseline():
     # A divergence observed while the sensor read failed must not be counted
@@ -881,7 +800,7 @@ def test_failed_read_does_not_consume_baseline():
     sensor = FakeSensor(lux=100)
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=100)
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     # Two qualifying ticks establish a pending divergence.
     bl.brightness = 260
     state, _ = ab.step_once(state, hw, CFG)
@@ -891,21 +810,21 @@ def test_failed_read_does_not_consume_baseline():
     sensor.fail_reads = True
     state, w = ab.step_once(state, hw, CFG)
     assert w is None
-    assert state.pref_offset == pref0               # NOT accepted
+    assert state.preferences == pref0               # NOT accepted
     assert state.last_raw == 200                     # baseline NOT consumed
     assert state.divergence_count == 0               # reset on the bad read
     # Even running many bad-read ticks never accepts:
     bl.brightness = 260
     for _ in range(20):
         state, _ = ab.step_once(state, hw, CFG)
-        assert state.pref_offset == pref0
+        assert state.preferences == pref0
         assert state.last_raw == 200
     # Once reads recover, the divergence must qualify afresh (3 ticks).
     sensor.fail_reads = False
     for _ in range(CFG.manual_divergence_ticks):
         state, _ = ab.step_once(state, hw, CFG)
     state, _ = ab.step_once(state, hw, CFG)
-    assert state.pref_offset != pref0
+    assert state.preferences != pref0
     assert state.last_raw == bl.brightness
 
 def test_failed_write_preserves_grace_and_last_raw():
@@ -916,7 +835,7 @@ def test_failed_write_preserves_grace_and_last_raw():
     sensor = FakeSensor(lux=2)                        # curve 375
     hw = FakeHardware(bl, sensor)
     state = _anchored_state(bl, lux=2)                 # parked at the floor
-    pref0 = state.pref_offset
+    pref0 = state.preferences
     sensor.lux = 700                                  # ramp target 9200
     # Run a couple of ticks to climb ticks_since_write out of grace.
     for _ in range(CFG.manual_settle_grace + 2):
@@ -930,7 +849,7 @@ def test_failed_write_preserves_grace_and_last_raw():
         state, _ = ab.step_once(state, hw, CFG)
     assert state.current == current_before            # held
     assert state.last_raw == last_raw_before          # unchanged
-    assert state.pref_offset == pref0                 # offset preserved
+    assert state.preferences == pref0                 # offset preserved
     # Grace counter keeps advancing (time passes, no successful write).
     assert state.ticks_since_write == tsw_before + 15
 
