@@ -15,6 +15,13 @@ Covers:
   - quantization-aware manual detection: a single raw step is not flagged
     as user input (no false detection from our own writes), a multi-raw-step
     change is; manual input during a ramp is recorded
+  - persistence- and grace-aware manual detection: a divergence must persist
+    for manual_divergence_ticks consecutive ticks (outside the post-write
+    settle grace) before being accepted; a transient divergence that resets
+    before the third tick is dropped; same-raw writes skip IO without
+    re-arming grace; ramp writes are deferred during grace/pending divergence
+    so a real manual input is not clobbered; manual is only accepted on a
+    usable sensor read
   - failed writes do not advance the controller's notion of current
     brightness and do not update last_raw
 
@@ -388,9 +395,10 @@ class FakeBacklight:
 class FakeSensor:
     def __init__(self, lux=100):
         self.lux = lux
+        self.fail_reads = False
 
     def read_lux(self):
-        return self.lux
+        return None if self.fail_reads else self.lux
 
 class FakeHardware:
     def __init__(self, bl, sensor):
@@ -408,6 +416,9 @@ class FakeHardware:
 
     def get_raw(self):
         return self._bl.get_raw()
+
+    def raw_for(self, value, config):
+        return self._bl.raw_for(value, config)
 
     def set(self, value, config):
         return self._bl.set(value, config)
@@ -440,33 +451,51 @@ def test_single_raw_step_not_flagged_as_manual():
     assert abs(state.current - target) <= CFG.deadband
 
 def test_multi_raw_step_flagged_as_manual():
-    # A change of manual_raw_delta (2) or more raw steps IS flagged as manual.
+    # A change of >= manual_raw_delta (4) raw steps, persisting for
+    # manual_divergence_ticks (3) consecutive ticks, IS flagged as manual.
     bl = FakeBacklight(max_raw=509, initial_raw=200)
     sensor = FakeSensor(lux=100)                     # curve 4000
     hw = FakeHardware(bl, sensor)
     state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
-                            lux_s=None, last_raw=bl.brightness)
+                            lux_s=None, last_raw=bl.brightness,
+                            divergence_count=0, ticks_since_write=0)
     state = _anchor(state, hw, CFG)
-    for _ in range(60):
+    # Settle well past the post-write grace (anchor writes nothing, so
+    # ticks_since_write just keeps climbing; ensure we are out of grace).
+    for _ in range(CFG.manual_settle_grace):
         state, _ = ab.step_once(state, hw, CFG)
+    assert state.ticks_since_write >= CFG.manual_settle_grace
     pref_before = state.pref_offset
-    # User raises brightness by 50 raw steps (~982 normalized).
+    last_raw_before = state.last_raw
+    # User raises brightness by 50 raw steps (~982 normalized) and holds it.
     bl.brightness = bl.brightness + 50
+    # One diverging tick is not enough (persistence filter).
+    state, w = ab.step_once(state, hw, CFG)
+    assert state.pref_offset == pref_before          # not yet accepted
+    assert state.last_raw == last_raw_before         # baseline not consumed
+    # Second diverging tick still not enough.
+    state, w = ab.step_once(state, hw, CFG)
+    assert state.pref_offset == pref_before
+    assert state.last_raw == last_raw_before
+    # Third consecutive diverging tick qualifies and accepts the manual input.
     state, w = ab.step_once(state, hw, CFG)
     assert w is None                                # accepted manual, no write
     assert state.pref_offset != pref_before         # recorded a preference
     assert state.current == bl.get()
     assert state.last_raw == bl.brightness           # baseline updated to user's raw
+    assert state.divergence_count == 0               # reset after acceptance
 
 def test_manual_during_ramp_quantization_aware():
     # Anchor near the curve at low lux, then raise ambient to start an upward
-    # ramp. User drops brightness by many raw steps mid-ramp -> recorded as a
-    # preference, not ignored, and auto resumes toward curve + preference.
+    # ramp. User drops brightness by many raw steps mid-ramp: the ramp is
+    # deferred (not clobbered) while the divergence qualifies, then the drop
+    # is recorded as a preference and auto resumes toward curve + preference.
     bl = FakeBacklight(max_raw=509, initial_raw=19)   # ~374 normalized ~ curve(2)=375
     sensor = FakeSensor(lux=2)                        # curve ~375; anchor here
     hw = FakeHardware(bl, sensor)
     state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
-                            lux_s=None, last_raw=bl.brightness)
+                            lux_s=None, last_raw=bl.brightness,
+                            divergence_count=0, ticks_since_write=0)
     state = _anchor(state, hw, CFG)
     assert abs(state.pref_offset) <= CFG.deadband     # anchored ~on the curve
     # Raise ambient to start an upward ramp toward curve(700)=9200.
@@ -474,17 +503,31 @@ def test_manual_during_ramp_quantization_aware():
     for _ in range(3):
         state, _ = ab.step_once(state, hw, CFG)
     assert state.current > 374                       # ramping up
-    # User drops brightness sharply (many raw steps).
+    ramp_current = state.current
+    ramp_last_raw = state.last_raw
+    # User drops brightness sharply (many raw steps) and holds it.
     bl.brightness = 50
+    # The ramp's last write re-armed the settle grace, so for the next
+    # manual_settle_grace ticks the divergence is presumed settling and not
+    # counted; during this time the ramp is deferred (not clobbering the
+    # user's input). After grace, manual_divergence_ticks consecutive
+    # diverging ticks qualify and accept the manual input. Throughout, no
+    # write should land on the hardware.
+    for _ in range(CFG.manual_settle_grace + CFG.manual_divergence_ticks):
+        state, w = ab.step_once(state, hw, CFG)
+        assert bl.brightness == 50                   # hardware untouched
+        assert w is None                              # write deferred, not issued
+    # The next tick (first after qualification) has accepted the manual input.
     state, w = ab.step_once(state, hw, CFG)
-    assert w is None                                # manual detected, no write
+    assert w is None                                 # accepted manual, no write
     assert state.pref_offset < 0
     assert state.current == bl.get()
+    assert state.last_raw == bl.brightness            # baseline consumed
     # Auto resumes toward curve + pref (well below bare curve), not reversing.
     bare = ab.lux_to_brightness(700)
-    for _ in range(80):
+    for _ in range(120):
         state, w = ab.step_once(state, hw, CFG)
-        if w is None:
+        if w is None and abs(state.current - (bare + state.pref_offset)) <= CFG.deadband:
             break
     target = clamp(bare + state.pref_offset, CFG.floor, NORM)
     assert abs(state.current - target) <= CFG.deadband
@@ -553,8 +596,293 @@ def test_failed_then_succeeded_write_resumes():
 
 
 # ---------------------------------------------------------------------------
-# Raw floor rounding: positive floor never yields raw 0
+# Manual detection: persistence, settle grace, deferral, failed reads
 # ---------------------------------------------------------------------------
+
+def _anchored_state(bl, lux, pref_offset=None, ticks_since_write=None):
+    """A ControlState already anchored at the given backlight/lux, out of any
+    post-write grace by default (so manual detection is immediately eligible).
+
+    By default pref_offset is chosen to park the controller at the current
+    backlight (curve + offset == current, so no ramp writes occur and last_raw
+    stays stable); pass an explicit pref_offset to override.
+    """
+    norm = round(bl.brightness * NORM / bl.max_raw)
+    curve = ab.lux_to_brightness(lux)
+    if pref_offset is None:
+        pref_offset = norm - curve
+    tsw = CFG.manual_settle_grace if ticks_since_write is None else ticks_since_write
+    return ab.ControlState(current=norm, pref_offset=pref_offset,
+                           anchored=True, lux_s=float(lux),
+                           last_raw=bl.brightness, divergence_count=0,
+                           ticks_since_write=tsw)
+
+def test_jitter_below_delta_not_flagged_near_threshold():
+    # Raw drift of 2-3 steps (below manual_raw_delta=4) is not flagged, even
+    # sustained. Observe behavior right at the threshold boundary: 3 steps
+    # never qualifies, 4 steps starts counting.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)                     # curve 4000
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=100)
+    pref0 = state.pref_offset
+    # Sustained 3-raw-step jitter (just below delta): never qualifies.
+    bl.brightness = 200 + 3
+    for _ in range(20):
+        state, w = ab.step_once(state, hw, CFG)
+        assert state.pref_offset == pref0            # never recorded as manual
+        assert state.last_raw == 200                 # baseline never consumed
+        assert state.divergence_count == 0           # not even counted
+    # 4-raw-step drift (at delta) starts counting toward the 3-tick threshold.
+    bl.brightness = 200 + 4
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 1              # counted, not yet accepted
+
+def test_exact_three_persistent_threshold_samples():
+    # Divergence qualifies at exactly manual_divergence_ticks (3) consecutive
+    # qualifying ticks; the 3rd is the accepting tick.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=100)
+    pref0 = state.pref_offset
+    bl.brightness = 260                              # +60 raw, well above delta
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 1
+    assert state.pref_offset == pref0 and state.last_raw == 200
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 2
+    assert state.pref_offset == pref0 and state.last_raw == 200
+    state, w = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 0               # reset on acceptance
+    assert w is None                                  # accepted, no write
+    assert state.pref_offset != pref0
+    assert state.current == bl.get()
+    assert state.last_raw == bl.brightness
+
+def test_reset_before_third_not_accepted():
+    # "three then recovery" is NOT how it works: if the divergence resets
+    # before the third qualifying tick, divergence_count resets to 0 and
+    # nothing is ever accepted. The two earlier qualifying ticks do not
+    # carry over after a reset.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=100)
+    pref0 = state.pref_offset
+    # Two qualifying ticks.
+    bl.brightness = 260
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 1
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 2
+    # Recovery: live raw returns to baseline before the third tick.
+    bl.brightness = 200
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 0               # reset, not accepted
+    assert state.pref_offset == pref0
+    assert state.last_raw == 200
+    # A subsequent single qualifying tick starts over from 1, not 3.
+    bl.brightness = 260
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 1
+    assert state.pref_offset == pref0
+
+def test_grace_blocks_detection_then_persistent_divergence_qualifies():
+    # After a successful changed-raw write, settle grace suppresses manual
+    # detection: divergence during grace is not counted. After grace
+    # expires, manual_divergence_ticks persistent qualifying ticks accept it.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)
+    hw = FakeHardware(bl, sensor)
+    # Start in grace (right after a write).
+    state = _anchored_state(bl, lux=100, ticks_since_write=0)
+    pref0 = state.pref_offset
+    # Force a real changed-raw write first to establish grace cleanly.
+    sensor.lux = 200                                  # curve 6000; ramp up
+    wrote = False
+    for _ in range(5):
+        state, w = ab.step_once(state, hw, CFG)
+        if w is not None:
+            wrote = True
+            break
+    assert wrote
+    assert state.ticks_since_write == 0              # grace (re)armed
+    # Now a divergence appears during grace. It must NOT be counted.
+    bl.brightness = bl.brightness + 60
+    for _ in range(CFG.manual_settle_grace):
+        state, _ = ab.step_once(state, hw, CFG)
+        assert state.divergence_count == 0           # held at 0 during grace
+        assert state.pref_offset == pref0            # never accepted during grace
+    # Grace has now expired. Persistent divergence qualifies over 3 ticks.
+    for _ in range(CFG.manual_divergence_ticks):
+        state, _ = ab.step_once(state, hw, CFG)
+        # not yet accepted until the third
+    # The accepting tick:
+    accepted = False
+    for _ in range(2):
+        prev = state.pref_offset
+        state, w = ab.step_once(state, hw, CFG)
+        if state.pref_offset != pref0 and state.last_raw == bl.brightness:
+            accepted = True
+            break
+    assert accepted
+    assert w is None
+
+def test_failed_read_does_not_consume_baseline():
+    # A divergence observed while the sensor read failed must not be counted
+    # toward manual and must never consume the raw baseline, even if it would
+    # otherwise be the third qualifying tick.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=100)
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=100)
+    pref0 = state.pref_offset
+    # Two qualifying ticks establish a pending divergence.
+    bl.brightness = 260
+    state, _ = ab.step_once(state, hw, CFG)
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.divergence_count == 2
+    # The third tick would qualify — but the sensor read fails.
+    sensor.fail_reads = True
+    state, w = ab.step_once(state, hw, CFG)
+    assert w is None
+    assert state.pref_offset == pref0               # NOT accepted
+    assert state.last_raw == 200                     # baseline NOT consumed
+    assert state.divergence_count == 0               # reset on the bad read
+    # Even running many bad-read ticks never accepts:
+    bl.brightness = 260
+    for _ in range(20):
+        state, _ = ab.step_once(state, hw, CFG)
+        assert state.pref_offset == pref0
+        assert state.last_raw == 200
+    # Once reads recover, the divergence must qualify afresh (3 ticks).
+    sensor.fail_reads = False
+    for _ in range(CFG.manual_divergence_ticks):
+        state, _ = ab.step_once(state, hw, CFG)
+    state, _ = ab.step_once(state, hw, CFG)
+    assert state.pref_offset != pref0
+    assert state.last_raw == bl.brightness
+
+def test_failed_write_preserves_grace_and_last_raw():
+    # A failed write does not advance current, does not update last_raw, and
+    # does not reset the grace counter (no settling occurs). Existing offset /
+    # curve / anchoring semantics are preserved.
+    bl = FakeBacklight(max_raw=509, initial_raw=200)
+    sensor = FakeSensor(lux=2)                        # curve 375
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=2)                 # parked at the floor
+    pref0 = state.pref_offset
+    sensor.lux = 700                                  # ramp target 9200
+    # Run a couple of ticks to climb ticks_since_write out of grace.
+    for _ in range(CFG.manual_settle_grace + 2):
+        state, _ = ab.step_once(state, hw, CFG)
+    tsw_before = state.ticks_since_write
+    last_raw_before = state.last_raw
+    current_before = state.current
+    # Now writes fail; the ramp cannot advance.
+    bl.fail_writes = True
+    for _ in range(15):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert state.current == current_before            # held
+    assert state.last_raw == last_raw_before          # unchanged
+    assert state.pref_offset == pref0                 # offset preserved
+    # Grace counter keeps advancing (time passes, no successful write).
+    assert state.ticks_since_write == tsw_before + 15
+
+def test_same_raw_write_skips_io_and_preserves_progress():
+    # A write whose raw output equals the last written raw is skipped (no IO),
+    # does not re-arm grace, but preserves normalized controller progress
+    # (current advances). Use a tiny max_raw so a normalized step quantizes to
+    # the same raw, forcing the redundant-IO path.
+    bl = FakeBacklight(max_raw=3, initial_raw=1)
+    sensor = FakeSensor(lux=100)
+    hw = FakeHardware(bl, sensor)
+    # curve(100)=4000 normalized -> raw round(4000*3/10000)=round(1.2)=1.
+    state = _anchored_state(bl, lux=100, ticks_since_write=CFG.manual_settle_grace)
+    # With max_raw=3, raw 1 covers normalized ~833..1666 (round(x*3/10000)=1),
+    # so a current in that band ramps up toward the 3333 target but the rounded
+    # raw stays 1 (== last_raw): the redundant-IO path triggers.
+    state = ab.replace(state, current=1000)
+    writes_before = bl.writes
+    tsw_before = state.ticks_since_write
+    state, w = ab.step_once(state, hw, CFG)
+    # Normalized current advanced toward the target...
+    assert state.current > 1000
+    # ...but no hardware write happened (redundant raw)...
+    assert bl.writes == writes_before
+    assert w is None                                  # nothing written
+    # ...and grace was NOT re-armed (counter advanced, not reset to 0).
+    assert state.ticks_since_write == tsw_before + 1
+    assert state.last_raw == 1                        # unchanged
+
+def test_deferred_write_does_not_clobber_real_manual_input():
+    # During a ramp, if the user sets a manual brightness that diverges from
+    # our last write, the daemon's next ramp write is deferred (not issued)
+    # so the user's value is preserved while detection qualifies. The
+    # hardware must not be overwritten until manual is accepted.
+    bl = FakeBacklight(max_raw=509, initial_raw=19)   # ~374 norm ~ curve(2)
+    sensor = FakeSensor(lux=2)
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=2)
+    sensor.lux = 700                                  # start an upward ramp
+    # Ramp a few ticks (writes land, grace re-arms each time).
+    for _ in range(3):
+        state, _ = ab.step_once(state, hw, CFG)
+    assert state.current > 374
+    user_raw = 400                                    # user raises brightness
+    bl.brightness = user_raw
+    # Run through grace + divergence qualification. The hardware must stay
+    # at the user's raw the whole time (ramp deferred on mismatch).
+    for _ in range(CFG.manual_settle_grace + CFG.manual_divergence_ticks):
+        state, w = ab.step_once(state, hw, CFG)
+        assert bl.brightness == user_raw              # never clobbered
+    # Acceptance tick:
+    state, w = ab.step_once(state, hw, CFG)
+    assert w is None
+    assert state.last_raw == user_raw                 # user's raw accepted
+    assert state.current == bl.get()
+
+def test_ramp_proceeds_during_grace_when_live_matches_last_write():
+    # During grace, if the live raw matches our last write (no manual input),
+    # the ramp must proceed normally — grace must not stall the ramp when
+    # there is nothing to protect. (Regression: an earlier condition deferred
+    # any mismatch-with-intended write during grace, freezing the ramp.)
+    bl = FakeBacklight(max_raw=509, initial_raw=85)
+    sensor = FakeSensor(lux=2)                         # curve 375; anchor low
+    hw = FakeHardware(bl, sensor)
+    state = _anchored_state(bl, lux=2, ticks_since_write=0)  # in grace
+    sensor.lux = 700                                   # ramp target 9200
+    wrote_count = 0
+    for _ in range(10):
+        state, w = ab.step_once(state, hw, CFG)
+        if w is not None:
+            wrote_count += 1
+    # The ramp must have advanced brightness despite starting in grace.
+    assert wrote_count > 0
+    assert state.current > round(85 * NORM / 509)
+
+def test_no_initial_grace_before_first_write():
+    # An initial grace before the first actual write is not applied: the very
+    # first ramp step (post-anchor, live matching the anchored raw) writes.
+    bl = FakeBacklight(max_raw=509, initial_raw=85)
+    sensor = FakeSensor(lux=2)
+    hw = FakeHardware(bl, sensor)
+    state = ab.ControlState(current=bl.get(), pref_offset=0, anchored=False,
+                            lux_s=None, last_raw=bl.brightness,
+                            divergence_count=0, ticks_since_write=0)
+    # Anchor (no write on the anchor tick by construction).
+    state = _anchor(state, hw, CFG)
+    assert bl.writes == 0
+    # Raise ambient; the first post-anchor ramp tick should write immediately
+    # (no initial grace to wait out).
+    sensor.lux = 700
+    state, w = ab.step_once(state, hw, CFG)
+    assert w is not None
+    assert bl.writes == 1
+
+
+
 
 def test_raw_for_positive_floor_never_zero():
     bl = FakeBacklight(max_raw=509, initial_raw=0)

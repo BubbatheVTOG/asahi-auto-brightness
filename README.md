@@ -38,7 +38,25 @@ Turning brightness up or down (brightness keys, a slider, or `brightnessctl`) do
 - The offset lives in **memory only** — it is not persisted to disk. Restarting the daemon resets it.
 - On **startup**, before the first valid lux sample, the daemon **anchors** the offset to your current backlight brightness (it reads the live brightness and the curve's target at the first lux sample and sets `pref_offset = current - curve_target`). This means restarting the daemon never immediately changes your last brightness: your screen stays where it was, and only subsequent ambient changes move it, continuing to track the curve relative to that anchored preference. Because the anchor is unbounded, a restart at an extreme brightness (e.g. at the floor) is preserved too — the floor/max output clamp only ever applies to the *written* value, never to the stored offset.
 
-User adjustments are detected every tick (during ramps and while parked) by comparing the **raw** live backlight against the raw value of the daemon's last successful write. The user is assumed to have adjusted brightness only when the raw reading differs by `>= manual_raw_delta` raw steps (default 2). A single raw step — the rounding of the daemon's own write, or readback jitter — is not flagged, so the daemon's own writes are never mistaken for manual input, and a one-raw-step manual nudge is still absorbed by the auto loop rather than ignored. This makes the detection independent of `max_raw` (no fixed normalized-unit threshold): it scales correctly across devices.
+User adjustments are detected every tick (during ramps and while parked) by comparing the **raw** live backlight against the raw value of the daemon's last successful write. Detection is quantization-, persistence-, and settling-aware:
+
+- **Quantization-aware:** the user is assumed to have adjusted brightness only when the raw reading differs by `>= manual_raw_delta` raw steps (default 4). Smaller drift — the rounding of the daemon's own write, or a couple of steps of readback jitter — is not flagged, so the daemon's own writes are never mistaken for manual input, and a small nudge is still absorbed by the auto loop rather than ignored. This makes the detection independent of `max_raw` (no fixed normalized-unit threshold): it scales correctly across devices.
+- **Persistence-aware:** the divergence must hold for `manual_divergence_ticks` consecutive ticks (default 3) before it is accepted as a manual input. A transient divergence that resets before the third tick is dropped — it is never recorded as a preference. This rejects brief readback excursions and one-off jitter without losing a genuine, held manual change.
+- **Settle grace:** after each successful write that *changes* the raw output, the detector enters a settle grace of `manual_settle_grace` ticks (default 30, ~3 s at the 10 Hz poll). During grace, divergence is presumed hardware settling (or dithering around the new raw), not user input, and is not counted toward acceptance. Grace is only re-armed by a write that actually changes the raw; a write whose raw output is unchanged is skipped entirely (no redundant IO) and does not re-arm grace, while still preserving the controller's normalized progress. An initial grace before the first write is not applied.
+- **No clobbering during detection:** during grace, or while a divergence is qualifying, a ramp write that would change the raw is deferred if the live raw has diverged from the last write — so a real manual input is not overwritten by the daemon's next ramp step before detection can qualify it. If the live raw matches the last write there is nothing to protect, so the ramp proceeds normally even during grace. The controller's normalized current is held during deferral and resumes from the true value once the input settles or qualifies.
+- **Usable reads only:** manual is only accepted on a usable sensor read. A divergence observed while the sensor read failed is not counted and never consumes the raw baseline; only actually accepted changes are logged.
+
+When a manual input is accepted, the daemon logs the transition once (`manual: raw <from> -> <to>, pref_offset=+N`) and adopts the user's raw as the new baseline.
+
+### Manual detection tuning
+
+| `Config` field | Default | Description |
+|----------------|---------|-------------|
+| `manual_raw_delta` | 4 | Raw steps the live backlight must differ from the daemon's last successful write to count as a divergence. ≥4 avoids quantization noise and a couple of steps of readback jitter. |
+| `manual_divergence_ticks` | 3 | Consecutive diverging ticks required before a divergence is accepted as manual. Raises the bar against transient drift; a held manual change still qualifies promptly. |
+| `manual_settle_grace` | 30 | Ticks after a successful changed-raw write during which divergence is presumed hardware settling, not user input (~3 s at the default 10 Hz poll). Only re-armed by a write that changes the raw. |
+
+The default `manual_raw_delta` was raised from an earlier value of 2, and the single-shot "any qualifying change is accepted immediately" detection was replaced with the persistence + grace scheme above. Earlier versions also used a 5-lux / 75%-of-target heuristic to pause auto-brightness on manual input; that is no longer used — manual changes now set a relative preference (never a pause), and there is no 75% reset.
 
 ## Zero lux
 
@@ -187,7 +205,9 @@ All tuning lives in the frozen `Config` dataclass. The first three are overridab
 | `max_step` | 800 | — | Max change per tick (8% of range) |
 | `deadband` | 10 | — | No write when within this of the target |
 | `floor` | 200 | — | Floor brightness (units out of 10000) |
-| `manual_raw_delta` | 2 | — | Raw steps the live backlight must differ from the daemon's last write to count as user input (≥2 avoids quantization noise; one raw step is not flagged) |
+| `manual_raw_delta` | 4 | — | Raw steps the live backlight must differ from the daemon's last write to count as a divergence (≥4 avoids quantization noise and readback jitter) |
+| `manual_divergence_ticks` | 3 | — | Consecutive diverging ticks required before a divergence is accepted as manual |
+| `manual_settle_grace` | 30 | — | Ticks after a successful changed-raw write during which divergence is presumed settling, not user input (~3 s at 10 Hz) |
 
 The preference offset is clamped to ±`NORM_MAX` (the full normalized range) and is not separately configurable; the written brightness is then clamped to `[floor, NORM_MAX]`.
 
