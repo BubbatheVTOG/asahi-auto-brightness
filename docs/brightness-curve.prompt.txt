@@ -1,0 +1,25 @@
+Create an infographic for a software README, 16:9 landscape, in the same visual style as the attached architecture diagram: dark #0d1117 background, flat design, thin crisp borders, white sans-serif text, blue and amber accents. The attached image is a STYLE reference only; do not copy its content.
+Use ONLY the text given below, spelled exactly. Do not add any other words or numbers.
+
+Title at top: "More light never means a dimmer screen"
+
+Along the bottom, a horizontal left-to-right arrow as an axis, captioned "Light sensor reading (lux)", with ten evenly spaced positions labelled exactly:
+0   1   5   20   50   100   200   400   700   1000+
+A small moon icon at the left end of the axis and a small sun icon at the right end.
+
+Above the axis, TWO ROWS of ten simple flat laptop icons, one laptop above each axis position, columns perfectly aligned.
+Each laptop screen is a flat fill whose lightness matches its percentage (2% is almost black, 100% is pure white), so in every row the screens get steadily lighter from left to right. Write each percentage in large text directly under its laptop.
+
+Row 1, with the heading "Built-in curve" in blue, laptops outlined in blue:
+2%  3%  6%  12%  24%  40%  60%  80%  92%  100%
+
+Row 2, with the heading "After you set 45% at 50 lux" in amber:
+2%  3%  6%  19%  45%  55%  68%  80%  92%  100%
+In row 2 only, the four laptops that differ from row 1 (19%, 45%, 55%, 68%) have an amber outline and amber percentage text; all other laptops in row 2 have a grey outline.
+
+--- follow-up edit of the first result ---
+
+Edit this image. Change only these three things and keep every word, number, position and size exactly as it is:
+1. Row 1 ("Built-in curve"): all ten laptops have the same blue outline and base, including the ones above 80%, 92% and 100%.
+2. Row 2: every laptop SCREEN fill is neutral grey with no colour tint, and identical to the screen fill of the same percentage in row 1 where the percentages match. Amber is used only on the outlines, bases and percentage text of 19%, 45%, 55% and 68%.
+3. The bottom axis is an arrow with a single arrowhead pointing right; remove the left arrowhead.

@@ -20,13 +20,14 @@ press your brightness keys as usual: it remembers what you wanted for that light
 ## ✨ What it does
 
 - **Follows the room**, with gentle fades and single hardware steps in the dark.
-- **Stays put.** Sensor noise and flicker don't make the screen bounce.
-- **Learns.** A correction reshapes the curve around that light level, not everywhere.
-- **Dims when you walk away** and comes straight back.
+- **Stays put.** Flicker within 2 lux or 10% doesn't move the screen.
+- **Learns.** A correction reshapes the curve mainly around that light level.
+- **Dims on request**, so your idle tool can dim the screen and restore it.
 - **Explains itself**: `status`, `simulate`, debug logs, and a skill for AI agents.
 
-Works on any desktop (developed on Hyprland). Needs no KDE, no D-Bus service, no
-Python packages.
+Built and tested on Hyprland. It needs no KDE, D-Bus service or Python packages.
+Turn off any other auto-brightness or idle dimming, or the daemon will learn
+those changes as yours.
 
 ## 📈 Light in, brightness out
 
@@ -38,11 +39,16 @@ them:
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Screen | 2% | 3% | 6% | 12% | 24% | 40% | 60% | 80% | 92% | 100% |
 
-**More light never means a dimmer screen.** The target brightness is monotonic:
-it only rises or stays level as lux rises, with or without lessons. If lessons
+**The curve only goes up: more light never asks for a dimmer screen.** The target
+brightness is monotonic: it only rises or stays level as lux rises, with or without lessons. If lessons
 contradict each other, the newest wins and older ones are bent to fit. That can
 leave flat stretches, and an extreme lesson caps (or lifts) everything on one side
 of it.
+
+![Two rows of laptop screens growing brighter from 0 to 1000+ lux. Built-in curve: 2, 3, 6, 12, 24, 40, 60, 80, 92, 100%. After you set 45% at 50 lux: 2, 3, 6, 19, 45, 55, 68, 80, 92, 100%.](docs/brightness-curve.png)
+
+In the second row, one correction raises the brightness at nearby light levels,
+leaves dark rooms and daylight alone, and the screens still only get brighter.
 
 This is a promise about the target for a given light level. At any one moment the
 screen can differ from the target for the sensor's reading:
@@ -95,7 +101,7 @@ listener {
 
 Just use your brightness keys. Good to know:
 
-- A lesson bends the built-in curve from about ⅛× to 8× the light you taught it in.
+- A lesson mostly bends the curve from about ⅛× to 8× the light you taught it in.
 - After you adjust, your setting holds until the light changes noticeably.
 - True darkness (0 lux) has its own lesson. Wait a couple of seconds after the
   lights go out before adjusting.
@@ -125,6 +131,9 @@ recent
   14:42:39  manual brightness change detected (raw ours=61 user=120), learned 23.6% at 20 lux
 ```
 
+In that output, `doing` says why the screen is where it is, and `yours %` is the
+curve including your lessons.
+
 ```bash
 auto-brightness debug on                     # detailed logging, no restart
 journalctl --user -u auto-brightness -f      # watch it think
@@ -150,7 +159,7 @@ it reads 0 lux. Use either method, then reboot.
 *Options*), open Terminal, run `curl https://alx.sh | sh`, and choose **Rebuild
 vendor firmware package**.
 
-The repo keeps [a copy of that script](third_party/asahi-installer/) from
+The repo keeps [a copy](third_party/asahi-installer/) of the script served at
 [alx.sh](https://alx.sh). It only fetches the installer, so it still needs the
 Asahi servers.
 
@@ -159,7 +168,7 @@ then:
 
 ```bash
 python3 extract-als-cal.py ioreg-full.xml
-sudo cp aop-als-cal.bin /lib/firmware/apple/
+sudo install -Dm644 aop-als-cal.bin /lib/firmware/apple/aop-als-cal.bin
 sudo dracut --force --kver $(uname -r)
 ```
 
@@ -178,8 +187,9 @@ XDG_STATE_HOME=$f XDG_RUNTIME_DIR=$f/run ALS_SENSOR=$f/als ALS_BACKLIGHT=$f/$d \
   ./auto-brightness --debug
 ```
 
-Both `XDG_` variables keep it away from your real lessons and running daemon. The
-fake device name must not match a real one, because `brightnessctl` selects by name.
+The two `XDG_` variables keep this copy away from your real lessons and running
+daemon. Give the fake device a name that no real device has, because
+`brightnessctl` picks devices by name.
 
 ## 🙏 Credits
 

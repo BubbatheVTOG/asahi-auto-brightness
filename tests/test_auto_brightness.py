@@ -133,6 +133,13 @@ def test_readme_table_matches_the_default_curve():
     assert tuple(zip(lux, screen, strict=True)) == ab.LUX_CURVE
 
 
+def test_numbers_shown_in_the_brightness_curve_picture():
+    # docs/brightness-curve.png prints these; regenerate it if this fails.
+    taught = ((50, 4500),)
+    assert [round(target(lux, taught) / 100) for lux, _ in ab.LUX_CURVE] == [
+        2, 3, 6, 19, 45, 55, 68, 80, 92, 100]
+
+
 def test_step_toward_deadband_floor_and_bulk():
     assert ab.step_toward(5000, 5005, CFG) == 5000
     assert ab.step_toward(CFG.floor, 0, CFG) == CFG.floor
