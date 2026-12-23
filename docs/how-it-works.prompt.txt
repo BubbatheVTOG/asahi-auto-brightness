@@ -1,0 +1,37 @@
+Create a clean, flat, technical architecture diagram for a software README, 16:9, landscape.
+Style: dark background (#0d1117), thin crisp borders, rounded rectangles, white sans-serif text,
+one accent colour per role (blue = sensing, green = decisions, amber = the user, purple = output).
+No photos, no 3D, no gradients, no decorative icons. Large legible text, generous spacing.
+Use ONLY the text given below, spelled exactly. Do not add any other words.
+
+Title at top: "Asahi Auto-Brightness — one tick every 100 ms"
+
+MAIN ROW, left to right, five boxes joined by solid arrows:
+
+Box A (blue): heading "Light sensor"; line "lux from sysfs"
+Box B (green): heading "1. Has the light changed?"; lines:
+  "Big change: follow in under 1 s"
+  "Small change (2 lux or 10%):"
+  "must hold still for 10 s"
+Box C (green): heading "2. How bright?"; lines:
+  "Default curve,"
+  "bent through your lessons"
+  "Never dimmer in brighter light"
+Box D (green): heading "3. Fade there"; lines:
+  "Smooth steps,"
+  "slowest in the dark"
+Box E (purple): heading "Backlight"; line "written via sysfs"
+
+LEARNING LOOP, below the main row (amber):
+A box "You press a brightness key" placed under Box E, with an arrow from it up into Box E.
+An arrow from it going left to a box "Lesson saved: this light → this brightness" placed under Box C.
+An arrow from the Lesson box up into Box C.
+A small caption beside the loop: "Your setting holds until the light changes noticeably"
+
+IDLE INPUT, above the main row (amber):
+A box "Idle: auto-brightness dim" above Box D, with an arrow down into Box D, and a small caption "fades to 10% at most".
+
+BOTTOM STRIP, a thin full-width bar (grey):
+"See what it is thinking:  status  ·  debug on  ·  simulate"
+
+Arrows must not cross each other or pass through boxes.

@@ -15,14 +15,7 @@ This small daemon brings that to [Asahi Linux](https://asahilinux.org/). It read
 the ambient light sensor and fades the backlight to match. When you disagree,
 press your brightness keys as usual: it remembers what you wanted for that light.
 
-```
-  ambient light            you
-        │                   │  brightness keys
-        ▼                   ▼
-   ┌─────────┐  lux    ┌──────────┐  smooth fade   ┌───────────┐
-   │ sensor  │ ──────▶ │  daemon  │ ─────────────▶ │ backlight │
-   └─────────┘         └──────────┘                └───────────┘
-```
+![How it works: every 100 ms the daemon reads the light sensor, decides whether the light has really changed (big changes in under a second, small ones only after holding still for 10 s), takes a brightness from the default curve bent through your lessons, and fades the backlight there. Pressing a brightness key saves a lesson, and an idle tool can ask it to dim.](docs/how-it-works.png)
 
 ## ✨ What it does
 
@@ -124,17 +117,11 @@ Using an AI agent? Point it at
 | Screen oddly bright or dim | Check `status` for a stray lesson, then start over |
 | Nothing happens | `systemctl --user status auto-brightness` |
 
-## ⚙️ How it works
+## ⚙️ Tuning
 
-Every 100 ms the daemon decides three things:
-
-1. **Has the light really changed?** Differences within 2 lux or 10% count only if
-   they hold still for 10 s. Bigger ones are followed in under a second.
-2. **How bright should that be?** A built-in curve, stretched through your lessons.
-3. **How to get there?** A fade paced for the eye, slowest near the bottom.
-
-The constants are in `Config` at the top of [`auto-brightness`](auto-brightness),
-and the default curve is `LUX_CURVE` just above it.
+The timing and noise constants are in `Config` at the top of
+[`auto-brightness`](auto-brightness), and the default curve is `LUX_CURVE` just
+above it.
 
 ## 📐 Sensor calibration
 
@@ -144,6 +131,10 @@ it reads 0 lux. Use either method, then reboot.
 **Asahi installer (recommended):** boot into Recovery (hold power, choose
 *Options*), open Terminal, run `curl https://alx.sh | sh`, and choose **Rebuild
 vendor firmware package**.
+
+The repo keeps [a copy of that script](third_party/asahi-installer/) from
+[alx.sh](https://alx.sh). It only fetches the installer, so it still needs the
+Asahi servers.
 
 **By hand:** in macOS run `ioreg -l -a > ioreg-full.xml`, copy the file to Linux,
 then:
