@@ -20,4 +20,5 @@ For debugging and reproducing behaviour, use the skill in `.agents/skills/auto-b
 - For changes to the visible response, check real hardware when available: in steady dim light, shine a flashlight at the sensor, hold it, then remove it. The panel should fade up and back down without chasing intermediate readings or jumping near the floor. Distinguish simulated results from observations on real hardware.
 - `docs/how-it-works.png` states timing and noise numbers. When they change, regenerate it from `docs/how-it-works.prompt.txt` and check every label. The same goes for `docs/brightness-curve.png` and the curve.
 - `third_party/` holds verbatim upstream copies; do not edit them.
+- `calibration/` is one laptop's factory data; keep it byte-identical. Never add the installer's `HmCA-*` file: it identifies the machine.
 - Do not deploy to `~/.local/bin` or restart the user's service without approval. Where the installed command runs this checkout, edits go live at the next restart: work on a copy until tests pass.

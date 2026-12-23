@@ -172,6 +172,9 @@ sudo install -Dm644 aop-als-cal.bin /lib/firmware/apple/aop-als-cal.bin
 sudo dracut --force --kver $(uname -r)
 ```
 
+The author's own file is [backed up in `calibration/`](calibration/). Each sensor
+is calibrated individually, so don't install it on another laptop.
+
 ## 🛠️ Development
 
 ```bash
