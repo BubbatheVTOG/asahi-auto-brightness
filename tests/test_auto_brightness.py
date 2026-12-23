@@ -124,6 +124,15 @@ def test_default_curve_is_monotonic():
     assert all(b >= a for a, b in pairwise(values))
 
 
+def test_readme_table_matches_the_default_curve():
+    readme = Path(__file__).parent.parent / "README.md"
+    lux, screen = (
+        [int(cell.strip().rstrip("+%")) for cell in line.split("|")[2:-1]]
+        for line in readme.read_text().splitlines()
+        if line.startswith(("| Lux |", "| Screen |")))
+    assert tuple(zip(lux, screen, strict=True)) == ab.LUX_CURVE
+
+
 def test_step_toward_deadband_floor_and_bulk():
     assert ab.step_toward(5000, 5005, CFG) == 5000
     assert ab.step_toward(CFG.floor, 0, CFG) == CFG.floor

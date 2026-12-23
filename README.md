@@ -28,6 +28,32 @@ press your brightness keys as usual: it remembers what you wanted for that light
 Works on any desktop (developed on Hyprland). Needs no KDE, no D-Bus service, no
 Python packages.
 
+## 📈 Light in, brightness out
+
+Every 100 ms the daemon samples the light sensor (`in_illuminance_input`, in whole
+lux). With no lessons, these points set the screen, with straight lines between
+them:
+
+| Lux | 0 | 1 | 5 | 20 | 50 | 100 | 200 | 400 | 700 | 1000+ |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Screen | 2% | 3% | 6% | 12% | 24% | 40% | 60% | 80% | 92% | 100% |
+
+**More light never means a dimmer screen.** The target brightness is monotonic:
+it only rises or stays level as lux rises, with or without lessons. If lessons
+contradict each other, the newest wins and older ones are bent to fit. That can
+leave flat stretches, and an extreme lesson caps (or lifts) everything on one side
+of it.
+
+This is a promise about the target for a given light level. At any one moment the
+screen can differ from the target for the sensor's reading:
+
+- changes within 2 lux or 10% are ignored until they hold still for 10 seconds;
+- after you adjust, your setting holds until a larger change;
+- idle dimming goes below it.
+
+The curve is `LUX_CURVE` and the timing constants are in `Config`, both at the top
+of [`auto-brightness`](auto-brightness).
+
 ## 🚀 Install
 
 You need an Asahi kernel **6.19+**, the [sensor calibration](#-sensor-calibration),
@@ -70,8 +96,6 @@ listener {
 Just use your brightness keys. Good to know:
 
 - A lesson bends the built-in curve from about ⅛× to 8× the light you taught it in.
-- Brighter rooms never get a dimmer screen, so an extreme lesson also caps (or
-  lifts) everything on one side of it. If lessons disagree, the newest wins.
 - After you adjust, your setting holds until the light changes noticeably.
 - True darkness (0 lux) has its own lesson. Wait a couple of seconds after the
   lights go out before adjusting.
@@ -116,12 +140,6 @@ Using an AI agent? Point it at
 | "backlight writes are failing" | Install the udev rule above |
 | Screen oddly bright or dim | Check `status` for a stray lesson, then start over |
 | Nothing happens | `systemctl --user status auto-brightness` |
-
-## ⚙️ Tuning
-
-The timing and noise constants are in `Config` at the top of
-[`auto-brightness`](auto-brightness), and the default curve is `LUX_CURVE` just
-above it.
 
 ## 📐 Sensor calibration
 
