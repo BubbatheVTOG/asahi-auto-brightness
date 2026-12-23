@@ -9,6 +9,9 @@ before the controller aims directly at the new target. The proportional and
 bulk step settings limit the desired ramp; physical writes also obey a
 relative raw-step limit (one hardware step at the darkest levels).
 
+A 0 lux reading must last 10s before it counts as dark (1 lux for 0.5s to
+end it), so flicker between 0 and 1 does not move the backlight.
+
 Manual adjustments teach a brightness at the first observable lux reading.
 The daemon leaves the externally set brightness alone during confirmation.
 It interpolates learned points with a monotone spline in log1p(lux), or uses
@@ -74,6 +77,8 @@ class Config:
                                # both modes still obey the physical raw cap
     dim_settle: float = 0.5    # seconds of stable readings after an abrupt fall
     bright_settle: float = 0.2 # seconds of stable readings after an abrupt rise
+    dark_enter: float = 10.0   # seconds of 0 lux before it counts as dark
+    dark_exit: float = 0.5     # seconds of 1 lux before dark ends
     manual_raw_delta: int = 4  # raw steps the live backlight must differ from
                                # our last successful write to count as user
                                # input (>=4 avoids quantization noise and a
@@ -151,6 +156,8 @@ class ControlState:
     lux_raw: Optional[int] = None
     candidate_lux: Optional[int] = None
     candidate_ticks: int = 0
+    dark: Optional[bool] = None  # None until the first sample
+    dark_ticks: int = 0          # consecutive samples arguing to flip `dark`
 
 
 def clamp(value, lo, hi):
@@ -178,8 +185,10 @@ def learn_preference(preferences, lux, brightness, config):
     brightness = clamp(brightness, config.floor, NORM_MAX)
     # Replace the nearest similar observation, breaking ties toward the more
     # recent point. Use the new lux so the fit honors the setting right here.
+    # 0 lux (darkness) only ever matches itself.
     index = min((i for i, (center, _) in enumerate(preferences)
-                 if abs(lux - center) <= max(1, 0.20 * center)),
+                 if (lux == 0) == (center == 0)
+                 and abs(lux - center) <= max(1, 0.20 * center)),
                 key=lambda i: (abs(lux - preferences[i][0]), -i), default=None)
     if index is not None:
         preferences = preferences[:index] + preferences[index + 1:]
@@ -265,6 +274,26 @@ def step_toward(current, target, config):
     else:
         step = clamp(round(distance * config.gain), 0, min(config.max_step, distance))
     return clamp(current + (step if err > 0 else -step), config.floor, NORM_MAX)
+
+def dark_latch(state, raw_lux, config):
+    """Debounce the 0/1 lux boundary. Returns (new_state, lux to act on).
+
+    A dim room flickers between 0 and 1, so 0 reads as 1 until it has lasted
+    dark_enter seconds, and 1 reads as 0 until it has lasted dark_exit.
+    Brighter samples end darkness at once.
+    """
+    if raw_lux is None:
+        return replace(state, dark_ticks=0), None
+    if state.dark is None or raw_lux > 1:
+        return replace(state, dark=raw_lux <= 0, dark_ticks=0), raw_lux
+    if (raw_lux <= 0) == state.dark:
+        return replace(state, dark_ticks=0), raw_lux
+    ticks = state.dark_ticks + 1
+    hold = config.dark_exit if state.dark else config.dark_enter
+    if ticks * config.poll + 1e-9 < hold:
+        return replace(state, dark_ticks=ticks), 0 if state.dark else 1
+    return replace(state, dark=not state.dark, dark_ticks=0), raw_lux
+
 
 def update_light(state, raw_lux, config):
     """Filter gradual changes; hold abrupt ones until the new light is stable."""
@@ -562,7 +591,7 @@ def step_once(state, hardware, config):
     a new manual preference. While qualifying a mismatch, defer ramp writes
     so they cannot erase the possible manual adjustment.
     """
-    raw_lux = hardware.read_lux()
+    state, raw_lux = dark_latch(state, hardware.read_lux(), config)
     live_raw = hardware.get_raw()
     actual = None if live_raw is None else round(live_raw * NORM_MAX / hardware.max_raw)
     prev_current = state.current

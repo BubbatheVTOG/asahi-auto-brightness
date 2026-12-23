@@ -40,6 +40,7 @@ _SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 _loader = importlib.machinery.SourceFileLoader("auto_brightness", _SCRIPT)
 _spec = importlib.util.spec_from_file_location("auto_brightness", _SCRIPT,
                                                loader=_loader)
+assert _spec is not None
 ab = importlib.util.module_from_spec(_spec)
 _loader.exec_module(ab)
 
@@ -260,7 +261,10 @@ def test_similar_lux_merges_at_the_new_observation():
     points = ((500, 5100), (0, 700))
     assert ab.learn_preference(points, 600, 5600, CFG) == ((0, 700), (600, 5600))
     assert ab.learn_preference(points, 601, 5600, CFG) == (*points, (601, 5600))
-    assert ab.learn_preference(points, 1, 800, CFG) == ((500, 5100), (1, 800))
+    # Darkness is its own lesson: neither 0 nor 1 lux overwrites the other.
+    assert ab.learn_preference(points, 1, 800, CFG) == (*points, (1, 800))
+    assert ab.learn_preference(((1, 800),), 0, 400, CFG) == ((1, 800), (0, 400))
+    assert ab.learn_preference(((0, 700),), 0, 400, CFG) == ((0, 400),)
     # Both observations qualify around 595 lux; replace only the nearest.
     points = ((680, 6000), (500, 4000))
     assert ab.learn_preference(points, 595, 5000, CFG) == ((500, 4000), (595, 5000))
@@ -358,6 +362,7 @@ def test_zero_lux_then_lit_resumes_tracking():
     # relative to the (still zero) preference.
     state = ab.ControlState(current=CFG.floor, pref_offset=0, anchored=True,
                             lux_s=0.0, last_raw=10)
+    write = None
     for _ in range(3):
         state, write = ab.tick(state, raw_lux=200, actual=state.current,
                                manual=None, config=CFG)
@@ -393,6 +398,7 @@ def test_startup_anchor_then_ambient_change_updates_brightness():
     pref = state.pref_offset
     assert state.anchored
     # Room brightens to 200 lux (curve 6000). Wait for the abrupt rise to settle.
+    write = None
     for _ in range(3):
         state, write = ab.tick(state, raw_lux=200, actual=state.current,
                                manual=None, config=CFG)
@@ -565,7 +571,7 @@ def test_dark_ramps_write_exactly_one_raw_step_in_both_directions():
     for sensor.lux, destination in ((25, 24), (0, 11)):
         observed = []
         start = bl.brightness
-        for _ in range(50):
+        for _ in range(150):  # includes the dark-entry delay
             state, write = ab.step_once(state, hw, CFG)
             if write is not None:
                 observed.append(bl.brightness)
@@ -863,6 +869,7 @@ def test_grace_blocks_detection_then_persistent_divergence_qualifies():
         # not yet accepted until the third
     # The accepting tick:
     accepted = False
+    w = None
     for _ in range(2):
         state, w = ab.step_once(state, hw, CFG)
         if state.preferences != pref0 and state.last_raw == bl.brightness:
@@ -884,6 +891,7 @@ def test_flashlight_removal_during_confirmation_keeps_both_preferences():
     low = bl.get()
     assert state.preferences == ((0, low),)
     sensor.lux = 1500
+    write = None
     for _ in range(60):
         state, write = ab.step_once(state, hw, CFG)
         if write is not None and bl.brightness >= 450:
@@ -900,7 +908,7 @@ def test_flashlight_removal_during_confirmation_keeps_both_preferences():
         state, write = ab.step_once(state, hw, CFG)
         assert write is None and bl.brightness == 260
     assert state.preferences == ((0, low), (1500, high))
-    for _ in range(60):
+    for _ in range(200):  # includes the dark-entry delay
         state, _ = ab.step_once(state, hw, CFG)
     assert bl.brightness == 34
 
@@ -1110,6 +1118,65 @@ def test_raw_for_clamps_to_max():
     bl = FakeBacklight(max_raw=509, initial_raw=0)
     assert bl.raw_for(NORM, CFG) == 509
     assert bl.raw_for(NORM + 5000, CFG) == 509
+
+
+# ---------------------------------------------------------------------------
+# Dark latch: 0 lux must persist before it counts
+# ---------------------------------------------------------------------------
+
+def _dark_rig(lux):
+    points = ((0, 400), (1, 1300))
+    bl = FakeBacklight(initial_raw=round(dict(points)[lux] * 509 / NORM))
+    sensor = FakeSensor(lux=lux)
+    state = ab.ControlState(bl.get(), 0, False, None, None, preferences=points)
+    hw = FakeHardware(bl, sensor)
+    return bl, sensor, hw, _anchor(state, hw, CFG)
+
+def _run(state, hw, ticks):
+    for _ in range(ticks):
+        state, _ = ab.step_once(state, hw, CFG)
+    return state
+
+def test_zero_one_flicker_does_not_move_the_backlight():
+    for held in (3, 30, 90):
+        bl, sensor, hw, state = _dark_rig(1)
+        for i in range(10):
+            sensor.lux = i % 2
+            state = _run(state, hw, held)
+        assert bl.writes == 0, held
+
+def test_sustained_dark_dims_and_brief_blips_do_not_wake():
+    bl, sensor, hw, state = _dark_rig(1)
+    sensor.lux = 0
+    state = _run(state, hw, 99)
+    assert bl.writes == 0
+    state = _run(state, hw, 60)
+    assert abs(bl.brightness - hw.raw_for(400, CFG)) <= 1  # deadband
+    writes = bl.writes
+    for _ in range(10):
+        for sensor.lux, ticks in ((1, 4), (0, 20)):
+            state = _run(state, hw, ticks)
+    assert bl.writes == writes
+
+def test_sustained_one_lux_leaves_dark():
+    bl, sensor, hw, state = _dark_rig(0)
+    sensor.lux = 1
+    state = _run(state, hw, 100)
+    assert abs(bl.brightness - hw.raw_for(1300, CFG)) <= 1
+
+def test_light_leaves_dark_without_the_exit_delay():
+    bl, sensor, hw, state = _dark_rig(0)
+    sensor.lux = 100
+    state = _run(state, hw, 4)
+    assert bl.writes > 0
+
+def test_manual_lesson_during_flicker_is_stored_at_one_lux():
+    bl, sensor, hw, state = _dark_rig(1)
+    sensor.lux = 0
+    state = _run(state, hw, 2)
+    bl.brightness = 120
+    state = _run(state, hw, CFG.manual_divergence_ticks)
+    assert state.preferences == ((0, 400), (1, bl.get()))
 
 
 # ---------------------------------------------------------------------------

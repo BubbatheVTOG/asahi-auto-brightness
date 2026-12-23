@@ -33,7 +33,7 @@ Key features (inspired by [macbook-ambient-sensor](https://github.com/juicecultu
 
 A confirmed brightness-key or slider adjustment teaches the daemon a screen brightness for the ambient light it first observed during the adjustment, not the light after the confirmation delay.
 
-- Manual adjustments at similar light levels update the same learned point. Readings are considered similar within 20% of the learned lux value, with a minimum tolerance of 1 lux.
+- Manual adjustments at similar light levels update the same learned point. Readings are considered similar within 20% of the learned lux value, with a minimum tolerance of 1 lux. The exception is 0 lux: darkness has its own point, which other readings never overwrite.
 - Distinct points shape a continuous target curve using monotonic cubic interpolation on a `log(1 + lux)` scale. Two settings can establish a useful dark-to-bright curve; add another only where the result is consistently off. If learned settings conflict (for example, a brighter screen setting at a lower lux reading), the daemon resolves the conflict in the effective curve so the target never decreases as lux rises. This does not overwrite the original learned records.
 - With no learned points, the daemon uses the default curve. On restart it starts from the current backlight level and fades toward the target for the current light.
 
@@ -53,6 +53,8 @@ Once the file is removed, start the service again with `systemctl --user start a
 ## Zero lux
 
 0 lux is a valid dark reading. The default curve maps it to the 2% floor, but you can teach the daemon a different setting for darkness.
+
+A dim room can flicker between 0 and 1 lux, so the two are told apart by duration: 0 is treated as 1 until it has lasted 10 seconds (`Config.dark_enter`), and once dark, 1 is treated as 0 until it has lasted 0.5 seconds (`Config.dark_exit`). Readings above 1 end darkness immediately. To teach a setting for darkness, wait at least 10 seconds in the dark before adjusting.
 
 ## Prerequisites
 
