@@ -1,33 +1,29 @@
 #!/usr/bin/env python3
 """
-auto-brightness — Ambient Light Sensor auto-brightness for Asahi Linux
-(brightnessctl/sysfs port of https://github.com/juicecultus/asahi-auto-brightness)
+auto-brightness — ambient-light screen brightness for Asahi Linux.
 
-Reads lux from the IIO sysfs node and drives the backlight via sysfs or
-brightnessctl. Small sensor changes use an EWMA; abrupt changes must settle
-before the controller aims directly at the new target. The proportional and
-bulk step settings limit the desired ramp; physical writes also obey a
-relative raw-step limit (one hardware step at the darkest levels).
+One tick every 100 ms:
 
-A 0 lux reading must last 10s before it counts as dark (1 lux for 0.5s to
-end it), so flicker between 0 and 1 does not move the backlight.
+  sensor  -> track_light()        which light level should the screen be set for?
+          -> brightness_target()  default curve, bent through your lessons
+          -> step_toward()        fade, one raw step at a time when dark
+          -> backlight
 
-Manual adjustments teach a brightness at the first observable lux reading.
-The daemon leaves the externally set brightness alone during confirmation.
-It interpolates learned points with a monotone spline in log1p(lux), or uses
-the default curve before any points are taught.
+Adjust the brightness yourself and that becomes a lesson for the current light.
 
-Usage:
-  auto-brightness [--debug]
+Commands:
+  auto-brightness [--debug]          run the daemon (what the service does)
+  auto-brightness status [--json]    what the daemon sees, and why
+  auto-brightness simulate SCENARIO  replay a light scenario without hardware
+  auto-brightness dim | undim        idle dimming, for hypridle and friends
+  auto-brightness debug on | off     debug logging without a restart
 
 Environment overrides (mainly for testing):
-  ALS_SENSOR       - path to the IIO in_illuminance_input file
-  ALS_BACKLIGHT    - path to the backlight sysfs directory
-  AB_POLL          - poll interval in seconds (default 0.1)
-  AB_GAIN          - proportional gain per tick (default 0.35)
-  AB_EMA           - EWMA alpha for lux smoothing (default 0.35)
-  AB_BULK_STEP     - max change per tick in bulk mode (default 2000)
-  AB_BULK_THRESHOLD - |error| above which bulk mode is used (default 1500)
+  ALS_SENSOR, ALS_BACKLIGHT          sensor file, backlight directory
+  XDG_STATE_HOME, XDG_RUNTIME_DIR    where lessons and live state are kept
+  AB_POLL, AB_GAIN, AB_BULK_STEP, AB_BULK_THRESHOLD
+
+Based on https://github.com/juicecultus/asahi-auto-brightness
 """
 
 import argparse
@@ -41,15 +37,17 @@ import sys
 import tempfile
 import time
 from bisect import bisect_left
+from collections import deque
 from dataclasses import dataclass, replace
 from functools import lru_cache
+from itertools import pairwise
 from pathlib import Path
 from typing import Optional
 
-NORM_MAX = 10000          # internal brightness scale (0..NORM_MAX)
+NORM_MAX = 10000                # internal brightness scale: 10000 = 100%
 MAX_SENSOR_LUX = (1 << 31) - 1  # bound malformed input without clipping real lux
 
-# Lux -> brightness % curve (linearly interpolated between points)
+# Default lux -> brightness % (linear between points)
 LUX_CURVE = (
     (0,     2),
     (1,     3),
@@ -62,36 +60,37 @@ LUX_CURVE = (
     (700,  92),
     (1000, 100),
 )
+CURVE_TOP_LUX = LUX_CURVE[-1][0]
+# A lesson bends the curve from about 1/8 to 8 times the light it was taught in.
+LESSON_REACH = math.log(8)
+STATUS_LUX = (0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 400, 1000)
 
 
 @dataclass(frozen=True)
 class Config:
-    poll: float = 0.1          # seconds between sensor reads
-    gain: float = 0.35         # proportional gain per tick (fraction of error)
-    ema: float = 0.35          # EWMA weight of a new lux sample
-    max_step: int = 800        # max change per tick in near mode (8% of NORM_MAX)
-    deadband: int = 10         # no write when within this of the target
-    floor: int = 200           # minimum brightness (units of NORM_MAX)
-    bulk_step: int = 2000      # max change per tick in bulk mode (large swings)
-    bulk_threshold: int = 1500 # |error| above this requests a bulk step;
-                               # both modes still obey the physical raw cap
-    dim_settle: float = 0.5    # seconds of stable readings after an abrupt fall
-    bright_settle: float = 0.2 # seconds of stable readings after an abrupt rise
-    dark_enter: float = 10.0   # seconds of 0 lux before it counts as dark
-    dark_exit: float = 0.5     # seconds of 1 lux before dark ends
-    manual_raw_delta: int = 4  # raw steps the live backlight must differ from
-                               # our last successful write to count as user
-                               # input (>=4 avoids quantization noise and a
-                               # couple of steps of readback jitter; smaller
-                               # drift is not flagged)
-    manual_divergence_ticks: int = 3   # consecutive qualifying ticks required
-                                       # before a divergence is accepted as
-                                       # manual (filters transient drift)
-    manual_settle_grace: int = 30      # ticks after a successful changed write
-                                       # during which divergence is presumed
-                                       # hardware settling, not user input
-                                       # (~3s at the default 10Hz poll)
-    debug: bool = False
+    poll: float = 0.1               # seconds between ticks
+    # Fading
+    gain: float = 0.35              # share of the remaining distance per tick
+    max_step: int = 800             # largest step when close to the target
+    deadband: int = 10              # close enough: do not write
+    floor: int = 200                # never dimmer than 2%
+    bulk_step: int = 2000           # step for large swings
+    bulk_threshold: int = 1500      # distance that counts as a large swing
+    # Light tracking
+    noise_lux: int = 2              # changes up to this many lux ...
+    noise_ratio: float = 0.10       # ... or this share of the level are noise
+    rise_settle: float = 0.2        # seconds a large rise must hold
+    fall_settle: float = 0.5        # seconds a large fall must hold
+    steady_settle: float = 10.0     # seconds a small change must hold still
+    unsettled_timeout: float = 3.0  # stop waiting for a large change to settle
+    lesson_steady: float = 2.0      # a reading held this long is what you see
+    # Manual adjustment detection
+    manual_raw_delta: int = 4       # raw steps away from our last write
+    manual_divergence_ticks: int = 3
+    manual_settle_grace: int = 30   # ticks after a write that are not counted
+    # Idle dimming and failures
+    idle_level: int = 1000          # dim to 10% when idle (never brightens)
+    retry_max: float = 60.0         # longest pause between failed writes
 
     @staticmethod
     def _env_int(name, default):
@@ -110,64 +109,118 @@ class Config:
         return value
 
     @classmethod
-    def from_env(cls, debug=False):
-        bulk_step = cls._env_int("AB_BULK_STEP", cls.bulk_step)
-        bulk_threshold = cls._env_int("AB_BULK_THRESHOLD", cls.bulk_threshold)
+    def from_env(cls):
         return cls(
             poll=float(os.environ.get("AB_POLL", "0.1")),
             gain=float(os.environ.get("AB_GAIN", "0.35")),
-            ema=float(os.environ.get("AB_EMA", "0.35")),
-            bulk_step=bulk_step,
-            bulk_threshold=bulk_threshold,
-            debug=debug,
+            bulk_step=cls._env_int("AB_BULK_STEP", cls.bulk_step),
+            bulk_threshold=cls._env_int("AB_BULK_THRESHOLD", cls.bulk_threshold),
         )
 
 
 # ---------------------------------------------------------------------------
-# Pure control core
+# Logging
 # ---------------------------------------------------------------------------
 
-@dataclass
-class ControlState:
-    """Mutable-by-replacement control state carried across ticks.
+EVENTS = deque(maxlen=30)  # recent log lines, shown by `status`
+ECHO = True                # `simulate` and the tests collect instead of print
 
-    `current` is the brightness last commanded or accepted. `pref_offset`
-    is an optional fallback curve offset; normal startup initializes it to zero.
-    `preferences` contains (lux, normalized brightness) observations in
-    oldest-first order. `pending_lux` captures the first usable lux sample of
-    a backlight mismatch.
-    `last_raw` is the last accepted raw backlight value (from startup, a
-    successful write, or a confirmed manual adjustment).
-    `lux_s` is the filtered tracking value; `lux_raw` is the last accepted
-    sensor sample, held while an abrupt change is being confirmed.
-    `divergence_count` counts consecutive qualifying samples outside grace.
-    `ticks_since_write` counts ticks since the last successful write, or is
-    None if the controller has not yet changed the raw backlight.
-    """
-    current: int
-    pref_offset: int
-    anchored: bool
-    lux_s: Optional[float]
-    last_raw: Optional[int]
-    divergence_count: int = 0
-    ticks_since_write: Optional[int] = None
-    preferences: tuple[tuple[int, int], ...] = ()
-    pending_lux: Optional[int] = None
-    lux_raw: Optional[int] = None
-    candidate_lux: Optional[int] = None
-    candidate_ticks: int = 0
-    dark: Optional[bool] = None  # None until the first sample
-    dark_ticks: int = 0          # consecutive samples arguing to flip `dark`
+
+def log(message):
+    EVENTS.append((time.time(), message))
+    if ECHO:
+        print(f"auto-brightness: {message}", flush=True)
+
+
+def percent(value):
+    return "?" if value is None else f"{value / 100:.1f}%"
+
+
+# ---------------------------------------------------------------------------
+# Light tracking (pure)
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Light:
+    """What the sensor says, and the light level the screen is set for."""
+    level: Optional[int] = None      # lux the screen is set for
+    reading: Optional[int] = None    # latest sample
+    steady: int = 0                  # consecutive samples equal to `reading`
+    candidate: Optional[int] = None  # large change waiting to settle
+    settled: int = 0                 # consecutive samples near `candidate`
+    outside: int = 0                 # consecutive samples far from `level`
+    pinned: bool = False             # you adjusted: ignore small changes
 
 
 def clamp(value, lo, hi):
     return max(lo, min(hi, value))
 
-def ema(previous, sample, alpha):
-    return float(sample) if previous is None else alpha * sample + (1 - alpha) * previous
+
+def is_noise(lux, level, config):
+    return abs(lux - level) <= max(config.noise_lux, config.noise_ratio * level)
+
+
+def held(ticks, seconds, config):
+    return ticks * config.poll + 1e-9 >= seconds
+
+
+def track_light(light, raw_lux, config):
+    """Advance one sample. Returns (light, reason); reason is set if `level` moves.
+
+    A large change moves the level once it settles. A small one (sensor noise,
+    flicker) must hold perfectly still for steady_settle seconds. 0 lux is only
+    reachable that second way, so 0/1 flicker never counts as darkness.
+    """
+    if raw_lux is None:
+        return replace(light, reading=None, steady=0, candidate=None,
+                       settled=0, outside=0), None
+    lux = clamp(raw_lux, 0, MAX_SENSOR_LUX)
+    steady = light.steady + 1 if lux == light.reading else 0
+    light = replace(light, reading=lux, steady=steady)
+    if light.level is None:
+        return replace(light, level=max(1, lux)), "start"
+
+    if is_noise(lux, light.level, config):
+        light = replace(light, candidate=None, settled=0, outside=0)
+        if (lux != light.level and not light.pinned
+                and held(steady, config.steady_settle, config)):
+            return replace(light, level=lux), "steady"
+        return light, None
+
+    near = light.candidate is not None and is_noise(lux, light.candidate, config)
+    light = replace(light, candidate=light.candidate if near else lux,
+                    settled=light.settled + 1 if near else 0,
+                    outside=light.outside + 1)
+    settle = config.rise_settle if lux > light.level else config.fall_settle
+    if held(light.settled, settle, config):
+        reason = "changed"
+    elif held(light.outside, config.unsettled_timeout, config):
+        reason = "unsettled"
+    else:
+        return light, None
+    return replace(light, level=max(1, lux), candidate=None, settled=0,
+                   outside=0, pinned=False), reason
+
+
+def lesson_lux(light, config):
+    """The light level a manual adjustment belongs to, judged as it begins.
+
+    A reading held for a moment is what you are looking at. Otherwise flicker
+    belongs to the current level, and a fresh change counts, but not as darkness.
+    """
+    if held(light.steady, config.lesson_steady, config):
+        return light.reading
+    if light.level is None or not is_noise(light.reading, light.level, config):
+        return max(1, light.reading)
+    return light.level
+
+
+# ---------------------------------------------------------------------------
+# Brightness curve and fading (pure)
+# ---------------------------------------------------------------------------
 
 def lux_to_brightness(lux, curve=LUX_CURVE):
-    """Map lux to normalized brightness units via the piecewise curve."""
+    """The default curve, in normalized brightness units."""
     if lux <= curve[0][0]:
         pct = curve[0][1]
     elif lux >= curve[-1][0]:
@@ -175,20 +228,33 @@ def lux_to_brightness(lux, curve=LUX_CURVE):
     else:
         pct = next(
             b0 + (lux - l0) / (l1 - l0) * (b1 - b0)
-            for (l0, b0), (l1, b1) in zip(curve, curve[1:])
+            for (l0, b0), (l1, b1) in pairwise(curve)
             if l0 <= lux <= l1
         )
     return int(round(pct / 100.0 * NORM_MAX))
 
+
+def lux_for_brightness(brightness, curve=LUX_CURVE):
+    """The lux at which the default curve reaches `brightness`."""
+    pct = brightness * 100 / NORM_MAX
+    if pct <= curve[0][1]:
+        return curve[0][0]
+    return next(
+        (l0 + (pct - b0) / (b1 - b0) * (l1 - l0)
+         for (l0, b0), (l1, b1) in pairwise(curve)
+         if pct <= b1),
+        curve[-1][0])
+
+
 def learn_preference(preferences, lux, brightness, config):
+    """Add a lesson. Preferences are (lux, brightness), oldest first."""
     lux = clamp(lux, 0, MAX_SENSOR_LUX)
     brightness = clamp(brightness, config.floor, NORM_MAX)
-    # Replace the nearest similar observation, breaking ties toward the more
-    # recent point. Use the new lux so the fit honors the setting right here.
-    # 0 lux (darkness) only ever matches itself.
+    # Replace the nearest lesson the daemon could not tell apart from this one.
+    # Darkness (0 lux) only ever matches itself.
     index = min((i for i, (center, _) in enumerate(preferences)
                  if (lux == 0) == (center == 0)
-                 and abs(lux - center) <= max(1, 0.20 * center)),
+                 and abs(lux - center) <= max(config.noise_lux, 0.20 * center)),
                 key=lambda i: (abs(lux - preferences[i][0]), -i), default=None)
     if index is not None:
         preferences = preferences[:index] + preferences[index + 1:]
@@ -196,67 +262,65 @@ def learn_preference(preferences, lux, brightness, config):
 
 
 @lru_cache(maxsize=16)
-def fit_preferences(preferences, floor):
-    """Build PCHIP knots without editing any of the recorded observations."""
-    centers, levels = [], []
-    # Keep the newest setting exact. In descending recency, constrain older
-    # points only as much as required by the already-fixed neighboring points.
+def curve_knots(preferences, floor):
+    """(lux, brightness) points the curve passes through, never decreasing.
+
+    Lessons go in newest first, so the newest wins any conflict. Anchors on the
+    default curve then keep lessons from reshaping distant light levels: out
+    there the curve is the default, clipped only as far as "never dimmer in
+    brighter light" requires.
+    """
+    knots = []
+
+    def neighbours(lux):
+        i = bisect_left(knots, (lux,))
+        low = knots[i - 1][1] if i else floor
+        high = knots[i][1] if i < len(knots) else NORM_MAX
+        return i, low, high
+
     for lux, level in reversed(preferences):
-        i = bisect_left(centers, lux)
-        lo = levels[i - 1] if i else floor
-        hi = levels[i] if i < len(levels) else NORM_MAX
-        centers.insert(i, lux)
-        levels.insert(i, clamp(level, lo, hi))
+        i, low, high = neighbours(lux)
+        knots.insert(i, (lux, clamp(level, low, high)))
 
-    if centers[0] > 0:
-        centers.insert(0, 0)
-        levels.insert(0, floor)
-    max_lux = LUX_CURVE[-1][0]
-    if centers[-1] < max_lux:
-        # Add only the remaining fraction of the default curve's headroom.
-        # A high-lux lesson thus shades the upper end instead of reverting to
-        # full brightness just past the observation.
-        headroom = (NORM_MAX - lux_to_brightness(centers[-1])) / NORM_MAX
-        levels.append(levels[-1] + (NORM_MAX - levels[-1]) * headroom)
-        centers.append(max_lux)
+    taught = [math.log1p(lux) for lux, _ in preferences]
+    for x in [t + side for t in taught for side in (-LESSON_REACH, LESSON_REACH)]:
+        lux = math.expm1(x)
+        if not 0 < lux < CURVE_TOP_LUX:
+            continue
+        if any(abs(x - t) < LESSON_REACH - 1e-9 for t in taught):
+            continue
+        i, low, high = neighbours(lux)
+        default = lux_to_brightness(lux)
+        level = clamp(default, low, high)
+        if level != default:
+            # A lesson is in the way: rejoin the default where it reaches it.
+            lux = lux_for_brightness(level)
+            i, low, high = neighbours(lux)
+        taken = i < len(knots) and knots[i][0] == lux
+        if 0 < lux < CURVE_TOP_LUX and low <= level <= high and not taken:
+            knots.insert(i, (lux, level))
 
-    xs = tuple(math.log1p(lux) for lux in centers)
-    widths = [b - a for a, b in zip(xs, xs[1:])]
-    secants = [(b - a) / width for a, b, width in zip(levels, levels[1:], widths)]
+    if not knots or knots[0][0] > 0:
+        knots.insert(0, (0, floor))
+    if knots[-1][0] < CURVE_TOP_LUX:
+        knots.append((CURVE_TOP_LUX, NORM_MAX))
+    return tuple(knots)
 
-    def end_slope(h0, h1, d0, d1):
-        return clamp(((2 * h0 + h1) * d0 - h0 * d1) / (h0 + h1), 0, 3 * d0)
 
-    if len(xs) == 2:
-        slopes = (secants[0], secants[0])
+def brightness_target(lux, preferences, config):
+    """The default curve, stretched to pass through every lesson."""
+    knots = curve_knots(preferences, config.floor)
+    i = bisect_left(knots, (lux,))
+    if i == 0 or i == len(knots):
+        return knots[0 if i == 0 else -1][1]
+    (lux0, level0), (lux1, level1) = knots[i - 1], knots[i]
+    base0, base1 = lux_to_brightness(lux0), lux_to_brightness(lux1)
+    # Follow the default curve's shape between the two knots.
+    if base1 > base0:
+        t = (lux_to_brightness(lux) - base0) / (base1 - base0)
     else:
-        slopes = [end_slope(widths[0], widths[1], secants[0], secants[1])]
-        for h0, h1, d0, d1 in zip(widths, widths[1:], secants, secants[1:]):
-            # Weighted harmonic mean: a flat interval forces zero tangent
-            # at its boundaries, keeping adjacent intervals monotone too.
-            w0, w1 = 2 * h1 + h0, h1 + 2 * h0
-            slopes.append((w0 + w1) / (w0 / d0 + w1 / d1) if d0 and d1 else 0)
-        slopes.append(end_slope(widths[-1], widths[-2], secants[-1], secants[-2]))
-    return xs, levels, slopes
-
-
-def brightness_target(lux, state, config):
-    if not state.preferences:
-        return clamp(lux_to_brightness(lux) + state.pref_offset, config.floor, NORM_MAX)
-
-    xs, levels, slopes = fit_preferences(state.preferences, config.floor)
-    x = math.log1p(max(0, lux))
-    hi = bisect_left(xs, x)
-    if hi == 0 or hi == len(xs):
-        return round(levels[0 if hi == 0 else -1])
-    lo = hi - 1
-    width = xs[hi] - xs[lo]
-    t = (x - xs[lo]) / width
-    # Cubic Hermite, written in terms of each endpoint's contribution.
-    a, b = 1 - t, t
-    value = (a * a * ((1 + 2 * t) * levels[lo] + t * width * slopes[lo])
-             + b * b * ((3 - 2 * t) * levels[hi] - a * width * slopes[hi]))
-    return round(value)
+        t = (lux - lux0) / (lux1 - lux0)
+    return clamp(round(level0 + t * (level1 - level0)), config.floor, NORM_MAX)
 
 
 def step_toward(current, target, config):
@@ -274,95 +338,6 @@ def step_toward(current, target, config):
     else:
         step = clamp(round(distance * config.gain), 0, min(config.max_step, distance))
     return clamp(current + (step if err > 0 else -step), config.floor, NORM_MAX)
-
-def dark_latch(state, raw_lux, config):
-    """Debounce the 0/1 lux boundary. Returns (new_state, lux to act on).
-
-    A dim room flickers between 0 and 1, so 0 reads as 1 until it has lasted
-    dark_enter seconds, and 1 reads as 0 until it has lasted dark_exit.
-    Brighter samples end darkness at once.
-    """
-    if raw_lux is None:
-        return replace(state, dark_ticks=0), None
-    if state.dark is None or raw_lux > 1:
-        return replace(state, dark=raw_lux <= 0, dark_ticks=0), raw_lux
-    if (raw_lux <= 0) == state.dark:
-        return replace(state, dark_ticks=0), raw_lux
-    ticks = state.dark_ticks + 1
-    hold = config.dark_exit if state.dark else config.dark_enter
-    if ticks * config.poll + 1e-9 < hold:
-        return replace(state, dark_ticks=ticks), 0 if state.dark else 1
-    return replace(state, dark=not state.dark, dark_ticks=0), raw_lux
-
-
-def update_light(state, raw_lux, config):
-    """Filter gradual changes; hold abrupt ones until the new light is stable."""
-    if raw_lux is None:
-        # Missing samples cannot establish a continuous stable interval.
-        return replace(state, candidate_lux=None, candidate_ticks=0)
-    sample = clamp(raw_lux, 0, MAX_SENSOR_LUX)
-    baseline = state.lux_raw if state.lux_raw is not None else state.lux_s
-    abrupt = (baseline is not None
-              and abs(sample - baseline) > max(1, 0.35 * (1 + min(sample, baseline))))
-    if not abrupt:
-        return replace(state, lux_raw=sample, lux_s=ema(state.lux_s, sample, config.ema),
-                       candidate_lux=None, candidate_ticks=0)
-
-    candidate = state.candidate_lux
-    if candidate is None or abs(sample - candidate) > max(2, 0.10 * (1 + candidate)):
-        candidate, ticks = sample, 0
-    else:
-        ticks = state.candidate_ticks + 1
-    settle = config.dim_settle if sample < baseline else config.bright_settle
-    if ticks * config.poll + 1e-9 < settle:
-        return replace(state, candidate_lux=candidate, candidate_ticks=ticks)
-    # Skip the EWMA on a confirmed jump: no intermediate curve targets.
-    return replace(state, lux_raw=sample, lux_s=float(sample),
-                   candidate_lux=None, candidate_ticks=0)
-
-
-def tick(state, raw_lux, actual, manual, config, *, manual_lux=None, hold=False):
-    """One pure control tick.
-
-    Inputs:
-      raw_lux  — current lux sample (None on transient read failure)
-      actual   — live backlight normalized to 0..NORM_MAX (None on read
-                 failure); used only to anchor on the first valid sample
-      manual   — the user's new normalized brightness if the shell detected a
-                 manual adjustment (live raw differs from our last written raw
-                 by >= manual_raw_delta raw steps for manual_divergence_ticks
-                 consecutive ticks, outside the post-write settle grace), else
-                 None. Detection/qualification lives in the shell (step_once);
-                 this function simply applies a decision the shell made.
-
-    hold prevents ramping while possible manual input is protected or the
-    raw backlight reading is unavailable. Returns (new_state, write_target),
-    where write_target is a proposed normalized brightness or None.
-    """
-    state = update_light(state, raw_lux, config)
-    if raw_lux is None:
-        return state, None
-
-    # Start from the live backlight without writing on the first tick. Later
-    # ticks fade to the saved profile or the unshifted default curve.
-    if not state.anchored:
-        base = actual if actual is not None else state.current
-        return replace(state, current=base, pref_offset=0, anchored=True), None
-
-    if manual is not None:
-        # Confirm at the current tick, but learn the light level at which the
-        # user actually adjusted the display, not the light after the delay.
-        observed_lux = raw_lux if manual_lux is None else manual_lux
-        preferences = learn_preference(state.preferences, observed_lux, manual, config)
-        return replace(state, current=manual, preferences=preferences), None
-
-    if hold or state.candidate_lux is not None:
-        return state, None
-    target = brightness_target(state.lux_s, state, config)
-    new_value = step_toward(state.current, target, config)
-    if new_value == state.current:
-        return state, None
-    return replace(state, current=new_value), new_value
 
 
 def limit_raw_step(current, target, max_raw):
@@ -383,11 +358,157 @@ def limit_raw_step(current, target, max_raw):
 
 
 # ---------------------------------------------------------------------------
-# Hardware shell (all sysfs / subprocess IO lives here)
+# Controller
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ControlState:
+    """Everything carried from one tick to the next."""
+    current: int                       # brightness last commanded or accepted
+    preferences: tuple[tuple[int, int], ...] = ()
+    light: Light = Light()
+    last_raw: Optional[int] = None     # raw value of `current`; None until started
+    pending_lux: Optional[int] = None  # lesson lux of an adjustment in progress
+    divergence_count: int = 0
+    ticks_since_write: Optional[int] = None
+    dimmed: bool = False               # idle dim in effect
+    woke: bool = False                 # a brightness change just ended the dim
+    write_failures: int = 0
+    retry_ticks: int = 0
+
+
+def describe(state):
+    if state.write_failures:
+        return "backlight writes are failing"
+    if state.dimmed:
+        return "dimmed while idle"
+    if state.pending_lux is not None:
+        return "confirming your adjustment"
+    if state.light.candidate is not None:
+        return "waiting for the light to settle"
+    if state.light.pinned:
+        return "holding your setting until the light changes noticeably"
+    return "following the light"
+
+
+def write(state, hardware, config, raw, brightness):
+    """Write `raw`, backing off exponentially while the hardware refuses."""
+    if hardware.set_raw(raw) is None:
+        failures = state.write_failures + 1
+        delay = min(config.retry_max, 2.0 ** min(failures - 1, 20))
+        first_at_cap = delay == config.retry_max > 2.0 ** min(failures - 2, 20)
+        if failures == 1 or first_at_cap:
+            log(f"backlight write failed ({hardware.error}); retrying in {delay:.0f}s")
+        return replace(state, write_failures=failures,
+                       retry_ticks=round(delay / config.poll)), None
+    if state.write_failures:
+        log(f"backlight write works again after {state.write_failures} failures")
+    return replace(state, current=brightness, last_raw=raw, ticks_since_write=0,
+                   write_failures=0, retry_ticks=0), brightness
+
+
+def fade(state, hardware, config, live_raw, target):
+    """Take one step from the current brightness toward `target`."""
+    if state.retry_ticks:
+        return state, None
+    brightness = step_toward(state.current, target, config)
+    if brightness == state.current:
+        return state, None
+    raw = hardware.raw_for(brightness, config)
+    if raw == live_raw:
+        return replace(state, current=brightness, last_raw=live_raw), None
+    step = limit_raw_step(live_raw, raw, hardware.max_raw)
+    if step != raw:
+        # Don't let the normalized ramp run ahead of the physical one.
+        brightness = round(step * NORM_MAX / hardware.max_raw)
+    return write(state, hardware, config, step, brightness)
+
+
+def wake(state, hardware, config):
+    """Leave the idle dim in a single write."""
+    brightness = brightness_target(state.light.level, state.preferences, config)
+    if state.retry_ticks:
+        return state, None
+    state, written = write(state, hardware, config,
+                           hardware.raw_for(brightness, config), brightness)
+    if written is not None:
+        log(f"idle dim off, restored {percent(brightness)}")
+        state = replace(state, dimmed=False, pending_lux=None, divergence_count=0)
+    return state, written
+
+
+def step_once(state, hardware, config, dim=False):
+    """Run one tick against the hardware. Returns (new_state, written_brightness).
+
+    A raw brightness that differs from our last write is you (or another tool).
+    Once it persists it becomes a lesson; until then nothing is written, so a
+    fade cannot erase it.
+    """
+    raw_lux = hardware.read_lux()
+    live_raw = hardware.get_raw()
+    light, reason = track_light(state.light, raw_lux, config)
+    if reason and light.level != state.light.level:
+        before = "?" if state.light.level is None else state.light.level
+        target = brightness_target(light.level, state.preferences, config)
+        log(f"light {before} -> {light.level} lux ({reason}), target {percent(target)}")
+    age = state.ticks_since_write
+    in_grace = age is not None and age < config.manual_settle_grace
+    state = replace(state, light=light, woke=False,
+                    ticks_since_write=None if age is None else age + 1,
+                    retry_ticks=max(0, state.retry_ticks - 1))
+
+    # A dead sensor must not leave the screen stuck in the idle dim.
+    if live_raw is None or (raw_lux is None and not state.dimmed):
+        return replace(state, divergence_count=0), None
+    actual = round(live_raw * NORM_MAX / hardware.max_raw)
+    if state.last_raw is None:  # first good tick: adopt, don't write
+        return replace(state, current=actual, last_raw=live_raw), None
+    diverging = abs(live_raw - state.last_raw) >= config.manual_raw_delta
+
+    if dim and not state.dimmed and not diverging:
+        log(f"idle dim on, from {percent(state.current)}")
+        state = replace(state, dimmed=True)
+    if state.dimmed:
+        if diverging or not dim:
+            # Touching brightness while dimmed wakes; it is not a lesson.
+            state, written = wake(state, hardware, config)
+            return replace(state, woke=diverging), written
+        ambient = brightness_target(light.level, state.preferences, config)
+        target = min(state.current, config.idle_level, ambient)  # never brighten
+        return fade(state, hardware, config, live_raw, target)
+
+    pending = None
+    if diverging:
+        pending = state.pending_lux
+        if pending is None:
+            pending = lesson_lux(light, config)
+    count = state.divergence_count + 1 if diverging and not in_grace else 0
+    state = replace(state, pending_lux=pending, divergence_count=count)
+
+    if count >= config.manual_divergence_ticks:
+        log(f"manual brightness change detected (raw ours={state.last_raw} "
+            f"user={live_raw}), learned {percent(actual)} at {pending} lux")
+        light = replace(light, level=pending, pinned=True, candidate=None,
+                        settled=0, outside=0)
+        return replace(state, current=actual, last_raw=live_raw, light=light,
+                       preferences=learn_preference(state.preferences, pending,
+                                                    actual, config),
+                       pending_lux=None, divergence_count=0), None
+
+    if diverging or light.candidate is not None:
+        return state, None
+    target = brightness_target(light.level, state.preferences, config)
+    return fade(state, hardware, config, live_raw, target)
+
+
+# ---------------------------------------------------------------------------
+# Hardware shell
 # ---------------------------------------------------------------------------
 
 class Hardware:
     """Sensor and backlight sysfs IO, with brightnessctl write fallback."""
+
+    error = ""  # why the last write failed
 
     def __init__(self, sensor_path, sensor_name, backlight_dir, max_raw, sysfs_write):
         self.sensor_path = sensor_path
@@ -406,7 +527,7 @@ class Hardware:
 
     @classmethod
     def detect(cls):
-        """Locate sensor and backlight; probe the write path. Returns None if missing."""
+        """Locate sensor and backlight; probe the write path. None if missing."""
         sensor = _find_sensor()
         backlight_dir = _find_backlight()
         if sensor is None or backlight_dir is None:
@@ -414,15 +535,14 @@ class Hardware:
         sensor_path, sensor_name = sensor
         try:
             max_raw = int(_read_file(os.path.join(backlight_dir, "max_brightness")))
-        except OSError:
+        except (OSError, ValueError):
             return None
         return cls(sensor_path, sensor_name, backlight_dir, max_raw,
                    cls._probe_sysfs_write(backlight_dir))
 
     @staticmethod
     def _probe_sysfs_write(backlight_dir):
-        """Direct sysfs writes may be blocked for the session user; write the
-        current value back to find out (harmless no-op)."""
+        """Write the current value back to see whether sysfs is writable."""
         path = os.path.join(backlight_dir, "brightness")
         try:
             with open(path) as f:
@@ -447,19 +567,10 @@ class Hardware:
         except (OSError, ValueError):
             return None
 
-    def get(self):
-        """Current backlight brightness, normalized to 0..NORM_MAX; None on failure."""
-        raw = self.get_raw()
-        if raw is None:
-            return None
-        return round(raw * NORM_MAX / self.max_raw)
-
     def raw_for(self, value, config):
-        """Raw backlight value for a normalized 0..NORM_MAX target.
+        """Raw backlight value for a 0..NORM_MAX target.
 
-        Clamps to [floor, NORM_MAX] in normalized units, scales to raw, and
-        guarantees a positive floor never rounds to raw 0 (so a non-zero
-        floor always yields at least raw 1 on devices with max_raw >= 1).
+        Clamps to [floor, NORM_MAX]; a positive floor never rounds to raw 0.
         """
         norm = clamp(int(value), config.floor, NORM_MAX)
         raw = round(norm * self.max_raw / NORM_MAX)
@@ -468,28 +579,62 @@ class Hardware:
         return clamp(raw, 0, self.max_raw)
 
     def set_raw(self, raw):
-        """Write an already-limited raw brightness, or return None on failure."""
-        if self.sysfs_write:
-            try:
-                with open(self.brightness_path, "w") as f:
-                    f.write(str(raw))
-                return raw
-            except OSError:
-                # Session lost write access; fall back permanently.
-                self.sysfs_write = False
-                log("sysfs write failed, falling back to brightnessctl")
+        """Write a raw brightness. Returns it, or None on failure.
+
+        sysfs is tried every time (it needs no login session); `sysfs_write`
+        records which way the last write went.
+        """
         try:
-            subprocess.run(["brightnessctl", "-d", self.device_name, "set", str(raw)],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=True)
+            with open(self.brightness_path, "w") as f:
+                f.write(str(raw))
+            self.sysfs_write = True
             return raw
-        except Exception:
+        except OSError:
+            self.sysfs_write = False
+        try:
+            result = subprocess.run(
+                ["brightnessctl", "-d", self.device_name, "set", str(raw)],
+                capture_output=True, text=True, timeout=5, check=False)
+        except (OSError, subprocess.SubprocessError) as err:
+            self.error = str(err)
             return None
+        if result.returncode:
+            self.error = result.stderr.strip() or f"exit {result.returncode}"
+            return None
+        return raw
+
+
+class SimHardware(Hardware):
+    """In-memory stand-in for `simulate` and the tests."""
+
+    def __init__(self, lux=100, raw=0, max_raw=509):
+        super().__init__("", "simulated", "simulated", max_raw, True)
+        self.lux = lux          # None simulates a failed read
+        self.raw = raw
+        self.writes = 0
+        self.attempts = 0
+        self.fail_writes = False
+        self.error = "simulated failure"
+
+    def read_lux(self):
+        return self.lux
+
+    def get_raw(self):
+        return self.raw
+
+    def set_raw(self, raw):
+        self.attempts += 1
+        if self.fail_writes:
+            return None
+        self.raw = raw
+        self.writes += 1
+        return raw
 
 
 def _read_file(path):
     with open(path) as f:
         return f.read().strip()
+
 
 def _find_sensor():
     env = os.environ.get("ALS_SENSOR")
@@ -506,6 +651,7 @@ def _find_sensor():
         return lux_file, name
     return None
 
+
 def _find_backlight():
     env = os.environ.get("ALS_BACKLIGHT")
     if env:
@@ -519,16 +665,45 @@ def _find_backlight():
 
 
 # ---------------------------------------------------------------------------
-# Logging
+# Files: lessons (kept) and runtime state (per login)
 # ---------------------------------------------------------------------------
-
-def log(message):
-    print(f"auto-brightness: {message}", flush=True)
-
 
 def preference_path():
     root = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
     return root / "asahi-auto-brightness" / "preferences.json"
+
+
+def runtime_dir():
+    """Holds status.json and the `dim` / `debug` flag files."""
+    root = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(
+        tempfile.gettempdir(), f"asahi-auto-brightness-{os.getuid()}")
+    return Path(root) / "asahi-auto-brightness"
+
+
+def set_flag(name, on):
+    path = runtime_dir() / name
+    if on:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        path.touch()
+    else:
+        path.unlink(missing_ok=True)
+
+
+def write_json(path, data):
+    """Atomically replace `path` with `data`. Raises OSError."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            temp = Path(f.name)
+            json.dump(data, f)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        temp.replace(path)
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
 
 
 def load_preferences(path):
@@ -550,8 +725,7 @@ def load_preferences(path):
                     and lux not in preferences):
                 raise ValueError("invalid or duplicate preference")
             preferences[lux] = brightness
-        # Version 1 had no recency metadata. Treat the on-disk order as a
-        # deterministic proxy (v1 writers sorted the points by lux).
+        # On-disk order is recency (version 1 files were sorted by lux).
         return tuple(preferences.items())
     except FileNotFoundError:
         return ()
@@ -561,141 +735,292 @@ def load_preferences(path):
 
 
 def save_preferences(path, preferences):
-    temp = None
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
-            temp = Path(f.name)
-            json.dump({"version": 2, "preferences": preferences}, f)
-            f.write("\n")
-            f.flush()
-            os.fsync(f.fileno())
-        temp.replace(path)
+        write_json(path, {"version": 2, "preferences": preferences})
     except OSError as err:
         log(f"cannot save preferences to {path}: {err}")
-        if temp is not None:
-            try:
-                temp.unlink(missing_ok=True)
-            except OSError:
-                pass
 
 
 # ---------------------------------------------------------------------------
-# Main loop
+# Daemon
 # ---------------------------------------------------------------------------
 
-def step_once(state, hardware, config):
-    """Run one tick against the hardware. Returns (new_state, write_target).
+def snapshot(state, hardware, config, debug):
+    """The daemon's view of the world, as written to status.json."""
+    level = state.light.level
+    target = None
+    if level is not None:
+        target = brightness_target(level, state.preferences, config)
+    if state.dimmed:
+        target = min(state.current, config.idle_level, target)
+    return {
+        "pid": os.getpid(),
+        "time": time.time(),
+        "doing": describe(state),
+        "reading": state.light.reading,
+        "level": level,
+        "brightness": state.current,
+        "target": target,
+        "raw": state.last_raw,
+        "max_raw": hardware.max_raw,
+        "write": "sysfs" if hardware.sysfs_write else "brightnessctl",
+        "write_failures": state.write_failures,
+        "error": hardware.error if state.write_failures else "",
+        "debug": debug,
+        "events": list(EVENTS),
+    }
 
-    Confirm persistent raw changes outside the settle grace before recording
-    a new manual preference. While qualifying a mismatch, defer ramp writes
-    so they cannot erase the possible manual adjustment.
-    """
-    state, raw_lux = dark_latch(state, hardware.read_lux(), config)
+
+def debug_line(state, hardware):
+    light = state.light
+    return (f"debug reading={light.reading} level={light.level} "
+            f"candidate={light.candidate} raw={hardware.get_raw()} "
+            f"ours={state.last_raw} brightness={percent(state.current)} "
+            f"doing={describe(state)!r}")
+
+
+def run(hardware, config, debug=False):
     live_raw = hardware.get_raw()
-    actual = None if live_raw is None else round(live_raw * NORM_MAX / hardware.max_raw)
-    prev_current = state.current
-    prev_last_raw = state.last_raw
-    age = state.ticks_since_write
-    in_grace = age is not None and age < config.manual_settle_grace
-    if age is not None:
-        state = replace(state, ticks_since_write=age + 1)
-
-    diverging = (state.anchored and live_raw is not None and prev_last_raw is not None
-                 and abs(live_raw - prev_last_raw) >= config.manual_raw_delta)
-    pending_lux = state.pending_lux if live_raw is None or diverging else None
-    if diverging and pending_lux is None:
-        pending_lux = raw_lux
-
-    if raw_lux is None:
-        state = update_light(state, raw_lux, config)
-        return replace(state, divergence_count=0, pending_lux=pending_lux), None
-
-    if not state.anchored:
-        if live_raw is None:
-            return state, None  # need both baselines before starting
-        state, _ = tick(state, raw_lux, actual, None, config)
-        return replace(state, last_raw=live_raw), None
-
-    count = state.divergence_count + 1 if diverging and not in_grace else 0
-    if diverging and count >= config.manual_divergence_ticks:
-        state, _ = tick(state, raw_lux, actual, actual, config, manual_lux=pending_lux)
-        log(f"manual brightness change detected (raw ours={prev_last_raw} "
-            f"user={live_raw}), learned {actual / 100:.1f}% at {pending_lux} lux")
-        return replace(state, last_raw=live_raw, divergence_count=0, pending_lux=None), None
-
-    # Park the ramp (but keep observing lux) during confirmation, and don't
-    # write blindly without a raw value to check the physical step against.
-    state, write_target = tick(state, raw_lux, actual, None, config,
-                               hold=diverging or live_raw is None)
-    state = replace(state, divergence_count=count, pending_lux=pending_lux)
-    if write_target is None:
-        return state, None
-
-    intended_raw = hardware.raw_for(write_target, config)
-    if intended_raw == live_raw:
-        return replace(state, last_raw=live_raw), None
-
-    next_raw = limit_raw_step(live_raw, intended_raw, hardware.max_raw)
-    written_raw = hardware.set_raw(next_raw)
-    if written_raw is not None:
-        if written_raw != intended_raw:
-            # Don't let the normalized ramp run ahead of the physical one.
-            write_target = round(written_raw * NORM_MAX / hardware.max_raw)
-        return replace(state, current=write_target, last_raw=written_raw,
-                       ticks_since_write=0), write_target
-
-    log("backlight write failed; holding brightness")
-    return replace(state, current=prev_current), None
-
-def run(hardware, config):
-    current = hardware.get()
-    if current is None:
+    if live_raw is None:
         log("cannot read backlight brightness, exiting")
         sys.exit(1)
 
     log(f"sensor '{hardware.sensor_name}' at {hardware.sensor_path}")
-    log(f"backlight {hardware.device_name} "
-        f"(max={hardware.max_raw}, write={'sysfs' if hardware.sysfs_write else 'brightnessctl'})")
-    log(f"poll={config.poll}s gain={config.gain} ema={config.ema} "
-        f"max_step={config.max_step} bulk_step={config.bulk_step} "
-        f"bulk_threshold={config.bulk_threshold} deadband={config.deadband} "
-        f"initial={current}/{NORM_MAX}")
+    log(f"backlight {hardware.device_name} (max={hardware.max_raw}, "
+        f"write={'sysfs' if hardware.sysfs_write else 'brightnessctl'})")
+    print(f"auto-brightness: config {config}", flush=True)  # too long for `status`
 
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
 
+    runtime = runtime_dir()
+    runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
+    set_flag("dim", False)  # never start stuck in an idle dim
     path = preference_path()
     preferences = load_preferences(path)
     log(f"loaded {len(preferences)} brightness preferences from {path}")
-    state = ControlState(current=current, pref_offset=0, anchored=False,
-                         lux_s=None, last_raw=None, preferences=preferences)
+    state = ControlState(round(live_raw * NORM_MAX / hardware.max_raw), preferences)
 
+    next_report = 0.0
+    reported_event = None
+    report_failed = False
+    last_debug = None
     while True:
         time.sleep(config.poll)
         previous = state.preferences
-        state, write_target = step_once(state, hardware, config)
+        state, _ = step_once(state, hardware, config, dim=(runtime / "dim").exists())
+        if state.woke:
+            set_flag("dim", False)
         if state.preferences != previous:
             save_preferences(path, state.preferences)
-        if config.debug:
-            lux_str = f"{state.lux_s:.1f}" if state.lux_s is not None else "-"
-            log(f"tick lux_s={lux_str} cur={state.current} "
-                f"learned={len(state.preferences)} write={write_target}")
+
+        debugging = debug or (runtime / "debug").exists()
+        if debugging:
+            line = debug_line(state, hardware)
+            if line != last_debug:
+                print(f"auto-brightness: {line}", flush=True)
+                last_debug = line
+        latest_event = EVENTS[-1] if EVENTS else None
+        if (time.monotonic() >= next_report
+                or (not report_failed and latest_event != reported_event)):
+            next_report = time.monotonic() + 1
+            reported_event = latest_event
+            try:
+                write_json(runtime / "status.json",
+                           snapshot(state, hardware, config, debugging))
+                report_failed = False
+            except OSError as err:
+                if not report_failed:
+                    log(f"cannot write status: {err}")
+                report_failed = True
+                next_report = time.monotonic() + 60
 
 
-def main():
-    args = argparse.ArgumentParser(description="ALS auto-brightness daemon")
-    args.add_argument("--debug", action="store_true",
-                      help="log lux/target/current on every tick")
-    options = args.parse_args()
-    config = Config.from_env(debug=options.debug)
+# ---------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------
+
+def status_report(config):
+    """Combine the daemon's live snapshot with the lessons on disk."""
+    try:
+        daemon = json.loads((runtime_dir() / "status.json").read_text())
+        running = time.time() - daemon["time"] < 5
+    except (OSError, ValueError, KeyError, TypeError):
+        daemon, running = None, False
+    path = preference_path()
+    preferences = load_preferences(path)
+    return {
+        "running": running,
+        "daemon": daemon,
+        "lessons_file": str(path),
+        "lessons": preferences,
+        "curve": [(lux, lux_to_brightness(lux),
+                   brightness_target(lux, preferences, config))
+                  for lux in STATUS_LUX],
+    }
+
+
+def render_status(report):
+    daemon = report["daemon"]
+    lines = []
+    if report["running"]:
+        lines += [
+            f"daemon    running, pid {daemon['pid']}, {daemon['write']} writes"
+            + (", debug on" if daemon["debug"] else ""),
+            f"doing     {daemon['doing']}",
+            f"light     sensor {daemon['reading']} lux, "
+            f"screen set for {daemon['level']} lux",
+            f"screen    {percent(daemon['brightness'])} now, "
+            f"{percent(daemon['target'])} target "
+            f"(raw {daemon['raw']}/{daemon['max_raw']})",
+        ]
+        if daemon["write_failures"]:
+            lines.append(f"errors    {daemon['write_failures']} failed writes: "
+                         f"{daemon['error']}")
+    else:
+        lines.append("daemon    NOT RUNNING "
+                     "(systemctl --user status auto-brightness)")
+    taught = ", ".join(f"{lux} lux = {percent(level)}"
+                       for lux, level in sorted(report["lessons"]))
+    lines.append(f"lessons   {taught or 'none (default curve)'}")
+    for label, column in (("lux", 0), ("default %", 1), ("yours %", 2)):
+        cells = (row[column] if column == 0 else round(row[column] / 100)
+                 for row in report["curve"])
+        lines.append(f"{label:<10}" + "".join(f"{cell:>5}" for cell in cells))
+    if daemon and daemon["events"]:
+        lines.append("recent" if report["running"] else "last seen")
+        lines += [f"  {time.strftime('%H:%M:%S', time.localtime(when))}  {message}"
+                  for when, message in daemon["events"][-10:]]
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# simulate
+# ---------------------------------------------------------------------------
+
+def parse_scenario(text):
+    """Parse "100:5,0/1@3:30,set=40,dim,undim" into a list of steps."""
+    steps = []
+    for token in (part.strip() for part in text.split(",")):
+        if token in ("dim", "undim"):
+            steps.append((token,))
+        elif token.startswith("set="):
+            steps.append(("set", float(token[4:])))
+        else:
+            light, _, seconds = token.partition(":")
+            values, _, period = light.partition("@")
+            readings = tuple(int(value) for value in values.split("/"))
+            flicker = len(readings) > 1
+            if (not seconds or flicker != bool(period)
+                    or float(period or 1) <= 0 or float(seconds) <= 0):
+                raise ValueError(f"bad step {token!r}")
+            steps.append(("light", readings, float(period or 1), float(seconds)))
+    if not any(step[0] == "light" for step in steps):
+        raise ValueError("scenario needs at least one LUX:SECONDS step")
+    return steps
+
+
+def simulate(steps, preferences, config, out=print):
+    """Replay steps through the real controller. Returns (state, hardware)."""
+    global ECHO
+    echo, ECHO = ECHO, False
+    EVENTS.clear()
+    first = next(step[1][0] for step in steps if step[0] == "light")
+    hardware = SimHardware(lux=first)
+    hardware.raw = hardware.raw_for(
+        brightness_target(max(1, first), preferences, config), config)
+    state = ControlState(0, preferences)
+    dim, tick = False, 0
+    try:
+        for step in steps:
+            if step[0] in ("dim", "undim"):
+                dim = step[0] == "dim"
+            elif step[0] == "set":
+                hardware.raw = round(step[1] * hardware.max_raw / 100)
+                out(f"{tick * config.poll:7.1f}s  you set {step[1]:g}%")
+            else:
+                _, readings, period, seconds = step
+                seen, writes = [], hardware.writes
+                for i in range(round(seconds / config.poll)):
+                    turn = int(i * config.poll / period + 1e-9)
+                    hardware.lux = readings[turn % len(readings)]
+                    state, _ = step_once(state, hardware, config, dim=dim)
+                    dim = dim and not state.woke
+                    seen.append(hardware.raw)
+                    while EVENTS:
+                        out(f"{tick * config.poll:7.1f}s  {EVENTS.popleft()[1]}")
+                    tick += 1
+                name = "/".join(map(str, readings))
+                out(f"{tick * config.poll:7.1f}s  = {name} lux for {seconds:g}s: "
+                    f"screen {hardware.raw * 100 / hardware.max_raw:.1f}% "
+                    f"(raw {hardware.raw}, ranged {min(seen, default=hardware.raw)}"
+                    f"..{max(seen, default=hardware.raw)}, "
+                    f"{hardware.writes - writes} writes)")
+    finally:
+        ECHO = echo
+    return state, hardware
+
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(
+        prog="auto-brightness", description="Ambient light auto-brightness")
+    parser.add_argument("--debug", action="store_true",
+                        help="log every change of reading or brightness")
+    commands = parser.add_subparsers(dest="command")
+    run_parser = commands.add_parser("run", help="run the daemon (default)")
+    run_parser.add_argument("--debug", action="store_true", default=argparse.SUPPRESS)
+    status = commands.add_parser("status", help="what the daemon sees and why")
+    status.add_argument("--json", action="store_true")
+    sim = commands.add_parser(
+        "simulate", help="replay a light scenario",
+        description="Steps are comma separated: LUX:SECONDS, A/B@PERIOD:SECONDS "
+                    "(flicker), set=PERCENT, dim, undim. "
+                    'Example: "100:5,0/1@3:30,set=20,0:15"')
+    sim.add_argument("scenario")
+    sim.add_argument("--no-lessons", action="store_true",
+                     help="ignore your saved lessons")
+    commands.add_parser("dim", help="idle dim")
+    commands.add_parser("undim", help="end the idle dim")
+    debug = commands.add_parser("debug", help="toggle daemon debug logging")
+    debug.add_argument("state", choices=("on", "off"))
+    return parser.parse_args(argv)
+
+
+def main(argv=None):
+    options = parse_args(argv)
+    if options.command in ("dim", "undim"):
+        set_flag("dim", options.command == "dim")
+        return 0
+    if options.command == "debug":
+        set_flag("debug", options.state == "on")
+        return 0
+
+    config = Config.from_env()
+    if options.command == "status":
+        report = status_report(config)
+        print(json.dumps(report) if options.json else render_status(report))
+        return 0 if report["running"] else 1
+    if options.command == "simulate":
+        try:
+            steps = parse_scenario(options.scenario)
+        except ValueError as err:
+            print(f"auto-brightness: {err}", file=sys.stderr)
+            return 2
+        preferences = () if options.no_lessons else load_preferences(preference_path())
+        simulate(steps, preferences, config)
+        return 0
 
     hardware = Hardware.detect()
     if hardware is None:
         log("no IIO illuminance sensor or backlight device found")
-        sys.exit(1)
-    run(hardware, config)
+        return 1
+    run(hardware, config, debug=options.debug)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
